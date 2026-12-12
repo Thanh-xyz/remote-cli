@@ -749,7 +749,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ),
       );
 
-  Future<void> _more() async {
+  Future<void> _more({Future<Map<String, dynamic>> Function()? attach}) async {
     final lane =
         ref
             .read(allBackendLanesProvider(widget.serverId))
@@ -768,6 +768,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         title: const Text('Thao tác với chat'),
         actions: [
           SessionAutomationControls(chatKey: _key),
+          if (attach != null)
+            CupertinoActionSheetAction(
+              onPressed: () => Navigator.pop(context, 'attach'),
+              child: const Text('Gắn điều khiển'),
+            ),
           if (canForceClose)
             CupertinoActionSheetAction(
               isDestructiveAction: true,
@@ -798,6 +803,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     if (!mounted || action == null) return;
     if (action == 'reload') {
       await _controller.reload();
+    } else if (action == 'attach' && attach != null) {
+      await confirmAttachControl(context, attach: attach);
     } else if (action == 'force-close') {
       if (!await confirmForceArchive(context) || !mounted) return;
       await _forceClose(lane);
@@ -1100,6 +1107,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         terminalSynced: queueState.synced,
                         injectable: queueState.injectable,
                       )));
+    final inlineAttach = canAttach && backend == AgentBackendId.claude;
+    Future<Map<String, dynamic>> attach() => backend == AgentBackendId.opencode
+        ? selectedClient!.attachSharedSession(
+            widget.lane.id,
+            directory: widget.lane.directory,
+          )
+        : bgClient!.attachControl(widget.lane.id);
     final queueItems = queueState.items;
     final queueMode = terminalQueueActive(
       capability: capabilities.terminalQueue,
@@ -1340,7 +1354,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           trailing: CupertinoButton(
             padding: EdgeInsets.zero,
             minimumSize: const Size(44, 44),
-            onPressed: _more,
+            onPressed: () =>
+                _more(attach: canAttach && !inlineAttach ? attach : null),
             child: const Icon(
               Icons.more_horiz_rounded,
               semanticLabel: 'Thêm thao tác',
@@ -1402,7 +1417,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   children: [
                     Expanded(
                       child: Row(
-                        mainAxisAlignment: canAttach
+                        mainAxisAlignment: inlineAttach
                             ? MainAxisAlignment.start
                             : MainAxisAlignment.center,
                         children: [
@@ -1498,16 +1513,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ],
                       ),
                     ),
-                    if (canAttach)
+                    if (inlineAttach)
                       BgAttachControl(
                         key: ValueKey((widget.serverId, widget.lane.id)),
-                        background: backend == AgentBackendId.claude,
-                        attach: () => backend == AgentBackendId.opencode
-                            ? selectedClient!.attachSharedSession(
-                                widget.lane.id,
-                                directory: widget.lane.directory,
-                              )
-                            : bgClient!.attachControl(widget.lane.id),
+                        attach: attach,
                       ),
                   ],
                 ),
