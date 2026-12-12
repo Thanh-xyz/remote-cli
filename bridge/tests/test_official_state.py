@@ -118,7 +118,7 @@ class OfficialStateTest(unittest.TestCase):
         sid = str(uuid.uuid4())
         paths = [self.registry(config, sid, child.pid, started - 60) for config in self.configs[:2]]
         self.open_bridge()
-        self.assertEqual(self.request("/info")[1]["diagnostics"], {"claudeProcStartMismatches": 0})
+        self.assertEqual(self.request("/info")[1]["diagnostics"]["claudeProcStartMismatches"], 0)
         cached_at = self.bridge.info_at
         for remaining in (2, 1, 0):
             self.bridge.scan_at = None
@@ -129,7 +129,7 @@ class OfficialStateTest(unittest.TestCase):
                 for endpoint in ("/info", "/info?auth=false"):
                     code, info, _ = self.request(endpoint)
                     self.assertEqual(code, 200)
-                    self.assertEqual(info["diagnostics"], {"claudeProcStartMismatches": remaining})
+                    self.assertEqual(info["diagnostics"]["claudeProcStartMismatches"], remaining)
                     self.assertEqual(self.bridge.info_at, cached_at)
             if remaining == 2:
                 self.registry(self.configs[0], sid, child.pid, started)

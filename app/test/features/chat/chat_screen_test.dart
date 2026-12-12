@@ -74,6 +74,21 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
   }
 
+  testWidgets('OpenCode attach is available in the chat actions menu', (
+    tester,
+  ) async {
+    await showChat(tester);
+    expect(find.byKey(const ValueKey('bg-attach-button')), findsNothing);
+    await tester.tap(find.byIcon(Icons.more_horiz_rounded));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Gắn điều khiển'));
+    await tester.pumpAndSettle();
+    expect(find.text('Gắn điều khiển?'), findsOneWidget);
+    await tester.tap(find.text('Huỷ'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'renders user text, markdown and horizontally scrolling code with copy',
     (tester) async {

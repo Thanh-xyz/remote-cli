@@ -102,6 +102,10 @@ class TokenTest(unittest.TestCase):
     def test_legacy_durable_overlay_cannot_erase_native_usage(self):
         bridge = object.__new__(rc.Bridge)
         bridge.lock = threading.RLock()
+        bridge.worker_lock = threading.Lock()
+        bridge.worker_watch = {}
+        bridge.background_work = {}
+        bridge._watch_worker_parent = lambda _: None
         bridge.db = sqlite3.connect(":memory:")
         self.addCleanup(bridge.db.close)
         for statement in ("CREATE TABLE prompts (session TEXT, uuid TEXT, id TEXT)",

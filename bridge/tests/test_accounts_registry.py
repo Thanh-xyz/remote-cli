@@ -201,13 +201,23 @@ elif args == ['auth', 'status', '--json']:
     def test_logout_correct_cli_environment_info_refresh_and_no_raw_logs(self):
         self.add("Other")
         aid = self.bridge.default_account
-        self.assertTrue(self.request("GET", "/info")[1]["backends"][0]["loggedIn"])
+
+        def check_login(expected):
+            for _ in range(10):
+                account = self.request("GET", "/info")[1]["backends"][0]
+                if "loggedIn" in account:
+                    self.assertIs(account["loggedIn"], expected)
+                    return
+                time.sleep(0.1)
+            self.fail("Claude login status was not published")
+
+        check_login(True)
         code, row = self.request("POST", "/accounts/" + aid + "/logout")
         self.assertEqual(code, 200)
         self.assertFalse(row["loggedIn"])
         launch = json.loads((self.home / ".claude/logout-env.json").read_text())
         self.assertEqual(launch, {"config": str(self.home / ".claude"), "args": ["auth", "logout"]})
-        self.assertFalse(self.request("GET", "/info")[1]["backends"][0]["loggedIn"])
+        check_login(False)
         self.assertNotIn("RAW_CLI_OUTPUT", (self.state / "bridge.log").read_text())
 
     def test_unsupported_logout_keeps_every_file(self):
@@ -338,10 +348,9 @@ elif args == ['auth', 'status', '--json']:
         row = self.add("Work")
         with mock.patch.object(self.bridge, "auto_archive", return_value=0) as archive:
             self.assertEqual(self.request("DELETE", "/accounts/" + row["id"])[0], 200)
-            self.assertFalse(archive.call_args[1]["apply"])
-            archive.reset_mock()
+            archive.assert_not_called()
             self.assertEqual(self.request("POST", "/accounts/" + self.bridge.default_account + "/logout")[0], 200)
-            self.assertFalse(archive.call_args[1]["apply"])
+            archive.assert_not_called()
 
     def test_info_counts_deduplicate_native_metadata_and_invalidate_after_writes_scans_and_restart(self):
         self.bridge.refresh_snapshot(force=True)
