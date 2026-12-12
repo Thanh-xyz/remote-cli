@@ -749,7 +749,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ),
       );
 
-  Future<void> _more() async {
+  Future<void> _more({Future<Map<String, dynamic>> Function()? attach}) async {
     final lane =
         ref
             .read(allBackendLanesProvider(widget.serverId))
@@ -768,6 +768,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         title: const Text('Thao tác với chat'),
         actions: [
           SessionAutomationControls(chatKey: _key),
+          if (attach != null)
+            CupertinoActionSheetAction(
+              onPressed: () => Navigator.pop(context, 'attach'),
+              child: const Text('Gắn điều khiển'),
+            ),
           if (canForceClose)
             CupertinoActionSheetAction(
               isDestructiveAction: true,
@@ -798,6 +803,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     if (!mounted || action == null) return;
     if (action == 'reload') {
       await _controller.reload();
+    } else if (action == 'attach' && attach != null) {
+      await confirmAttachControl(context, attach: attach);
     } else if (action == 'force-close') {
       if (!await confirmForceArchive(context) || !mounted) return;
       await _forceClose(lane);
@@ -1087,12 +1094,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ? selectedClient
         : null;
     final queueState = ref.watch(terminalQueueControllerProvider(_queueKey));
-    final canBgAttach = shouldOfferBgAttach(
-      supported: capabilities.bgAttach && bgClient != null,
-      liveKind: state.liveKind,
-      terminalSynced: queueState.synced,
-      injectable: queueState.injectable,
-    );
+    final backend = widget.lane.backend;
+    final canAttach =
+        capabilities.bgAttach &&
+        (backend == AgentBackendId.opencode
+            ? selectedClient != null
+            : bgClient != null &&
+                  (backend != AgentBackendId.claude ||
+                      shouldOfferBgAttach(
+                        supported: true,
+                        liveKind: state.liveKind,
+                        terminalSynced: queueState.synced,
+                        injectable: queueState.injectable,
+                      )));
+    final inlineAttach = canAttach && backend == AgentBackendId.claude;
+    Future<Map<String, dynamic>> attach() => backend == AgentBackendId.opencode
+        ? selectedClient!.attachSharedSession(
+            widget.lane.id,
+            directory: widget.lane.directory,
+          )
+        : bgClient!.attachControl(widget.lane.id);
     final queueItems = queueState.items;
     final queueMode = terminalQueueActive(
       capability: capabilities.terminalQueue,
@@ -1333,7 +1354,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           trailing: CupertinoButton(
             padding: EdgeInsets.zero,
             minimumSize: const Size(44, 44),
-            onPressed: _more,
+            onPressed: () =>
+                _more(attach: canAttach && !inlineAttach ? attach : null),
             child: const Icon(
               Icons.more_horiz_rounded,
               semanticLabel: 'Thêm thao tác',
@@ -1395,7 +1417,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   children: [
                     Expanded(
                       child: Row(
-                        mainAxisAlignment: canBgAttach
+                        mainAxisAlignment: inlineAttach
                             ? MainAxisAlignment.start
                             : MainAxisAlignment.center,
                         children: [
@@ -1491,9 +1513,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ],
                       ),
                     ),
-                    if (canBgAttach)
+                    if (inlineAttach)
                       BgAttachControl(
-                        attach: () => bgClient!.attachControl(widget.lane.id),
+                        key: ValueKey((widget.serverId, widget.lane.id)),
+                        attach: attach,
                       ),
                   ],
                 ),
@@ -2184,7 +2207,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   item.state == TerminalQueueItemState.unknown,
             ));
     return SessionPolling(
-      interval: const Duration(seconds: 3),
+      interval: queueItems.any((item) => item.state.pending)
+          ? const Duration(seconds: 3)
+          : const Duration(seconds: 30),
       enabled: queuePolling,
       onPoll: () async {
         await ref
@@ -2194,7 +2219,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             ref.read(terminalQueueControllerProvider(_queueKey)).error == null;
       },
       child: SessionPolling(
-        interval: const Duration(seconds: 4),
+        interval: const Duration(seconds: 45),
         enabled: state.liveOnTerminal || state.liveKind == 'headless',
         onPoll: () async {
           await _controller.refresh(silent: true);

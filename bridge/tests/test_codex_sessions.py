@@ -150,8 +150,86 @@ class CodexSessionsTest(unittest.TestCase):
         for row in starts:
             self.assertEqual(row["params"]["approvalPolicy"], "untrusted")
             self.assertEqual(row["params"]["approvalsReviewer"], "user")
-            self.assertEqual(row["params"]["sandboxPolicy"], {"type": "readOnly", "networkAccess": False})
+            self.assertEqual(row["params"]["sandboxPolicy"], {
+                "type": "workspaceWrite", "networkAccess": False, "writableRoots": [],
+                "excludeTmpdirEnvVar": True, "excludeSlashTmp": True})
 
+    def test_created_and_resumed_threads_can_write_inside_their_workspace(self):
+        sid = self.create()
+        marker = self.work / "codex-workspace-fixture"
+        for _ in range(2):
+            self.assertEqual(self.prompt(sid, "write-workspace")[0], 202)
+            self.done(sid)
+            self.assertEqual(marker.read_text(), "written by fixture")
+            marker.unlink()
+        frames = [r for r in self.audit() if r.get("method") in ("thread/start", "thread/resume")]
+        self.assertEqual([r["method"] for r in frames], ["thread/start", "thread/resume", "thread/resume"])
+        for frame in frames:
+            self.assertEqual(frame["params"]["cwd"], str(self.work))
+            self.assertEqual(frame["params"]["sandbox"], "workspace-write")
+
+    def test_missing_thread_does_not_block_a_new_session_before_its_first_turn(self):
+        (self.state / "codex-mode.txt").write_text("lazy-rollout")
+        missing = "cdx:" + str(uuid.uuid4())
+        status, error = self.request("GET", "/sessions/" + missing + "/messages")
+        self.assertEqual(status, 404)
+        self.assertEqual(error["error"]["code"], "session_not_found")
+        self.assertFalse(self.bridge.codex.unsupported)
+
+        sid = self.create()
+        self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": None, "cwd": str(self.work)}
+        self.assertEqual(self.request("GET", "/sessions/" + sid)[0], 200)
+        self.assertEqual(self.request("GET", "/sessions/" + sid + "/messages"), (200, []))
+        for _ in range(2):
+            self.assertEqual(self.prompt(sid)[0], 202)
+            self.done(sid)
+        self.assertFalse(any(row.get("method") == "thread/resume" for row in self.audit()))
+        self.assertTrue(self.request("GET", "/sessions/" + sid + "/messages")[1])
+
+    def test_read_only_server_allows_chat_and_explains_a_blocked_write(self):
+        (self.state / "codex-mode.txt").write_text("read-only")
+        sid = self.create()
+        self.assertEqual(self.prompt(sid)[0], 202)
+        self.done(sid)
+        self.assertEqual(self.prompt(sid, "write-workspace")[0], 202)
+        self.done(sid)
+        event = next(r for r in shared.wait_frames(self.channel, lambda rows: any(
+            r["type"] == "session.error" for r in rows)) if r["type"] == "session.error")
+        self.assertEqual(event["data"]["code"], "codex_workspace_policy")
+        self.assertIn("giới hạn quyền ghi", event["data"]["message"])
+        self.assertNotIn("private fixture", event["data"]["message"])
+        self.assertFalse((self.work / "codex-workspace-fixture").exists())
+        for row in self.audit():
+            if row.get("method") == "turn/start":
+                self.assertEqual(row["params"]["sandboxPolicy"], {"type": "readOnly", "networkAccess": False})
+
+    def test_managed_requirements_can_restrict_the_workspace_to_read_only(self):
+        (self.state / "codex-mode.txt").write_text("managed-read-only")
+        self.create()
+        start = next(r for r in self.audit() if r.get("method") == "thread/start")
+        self.assertEqual(start["params"]["sandbox"], "read-only")
+
+    def test_verified_sandbox_never_exceeds_the_request(self):
+        (self.state / "codex-mode.txt").write_text("read-only-promoted")
+        error = self.request("POST", "/sessions", {"backend": "codex", "directory": str(self.work)})
+        self.assertEqual(error[0], 502)
+        self.assertFalse(any(row.get("method") == "turn/start" for row in self.audit()))
+
+    def test_expanded_workspace_policy_is_rejected(self):
+        sid = self.create()
+        thread = self.bridge.codex.call("thread/read", {"threadId": sid[4:]})["thread"]
+        response = {"thread": thread, "approvalPolicy": "untrusted", "approvalsReviewer": "user"}
+        checked = {"cwd": str(self.work), "sandbox": "workspace-write"}
+        policy = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False,
+                  "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+        escaped = self.work / "outside"
+        escaped.symlink_to(self.work.parent, target_is_directory=True)
+        for change in ({"writableRoots": [str(self.work.parent)]}, {"writableRoots": [str(escaped)]},
+                       {"networkAccess": True}, {"excludeSlashTmp": False}, {"excludeTmpdirEnvVar": False}):
+            with self.subTest(change=change), self.bridge.lock:
+                with self.assertRaises(rc.ApiError) as error:
+                    self.bridge.codex.verify_safe(dict(response, sandbox=dict(policy, **change)), checked)
+                self.assertEqual(error.exception.code, "codex_protocol_unsupported")
     def test_terminal_live_idle_is_read_only_then_resumes_after_exit(self):
         sid = self.create()
         self.processes[456] = {"ppid": 1, "started": 1, "backend": "codex", "nativeId": sid[4:], "headless": False}
@@ -259,6 +337,20 @@ class CodexSessionsTest(unittest.TestCase):
             self.done(sid)
         results = [row["result"] for row in self.audit() if row.get("id") == "server-approval"]
         self.assertEqual(results, [{"decision": "accept"}, {"permissions": {"network": {"enabled": True}}, "scope": "turn"}])
+
+    def test_outside_workspace_file_requests_require_an_explicit_reply(self):
+        sid = self.create()
+        self.bridge.set_automation(sid, {"autoAccess": True})
+        for decision, expected in (("once", "accept"), ("reject", "decline")):
+            request = self.approval(sid, "outside-file")
+            self.assertTrue(request["input"]["requiresManualApproval"])
+            self.bridge.sweep_automation()
+            self.assertEqual(self.bridge.permissions(), [request])
+            self.assertEqual(self.request("POST", "/permissions/" + request["id"] + "/reply",
+                                          {"decision": decision})[0], 200)
+            self.done(sid)
+            self.assertEqual([r["result"]["decision"] for r in self.audit()
+                              if r.get("id") == "server-approval"][-1], expected)
 
     def test_unparsed_commands_and_terminal_input_are_marked_for_manual_review(self):
         sid = self.create()
@@ -604,9 +696,13 @@ class CodexSessionsTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CODEX_FIXTURE_VERSION": "0.174.0"}), mock.patch.object(
                 rc, "CODEX_PROTOCOLS", {hashlib.sha256(schema).hexdigest(): "app-server-v2-0.174.0"}):
             info = self.bridge.codex.info(False)
+            sid = self.create()
+            self.assertEqual(self.prompt(sid, "write-workspace")[0], 202)
+            self.done(sid)
         self.assertFalse(info["setupOnly"])
         self.assertEqual(info["compatibility"], "app-server-v2-0.174.0")
         self.assertEqual(info["capabilities"]["protocol"], "app-server-v2-0.174.0")
+        self.assertTrue((self.work / "codex-workspace-fixture").is_file())
 
     def test_partial_answer_phase_is_accepted_without_becoming_the_final_answer(self):
         at = int(time.time()) - 600
@@ -641,8 +737,48 @@ class CodexSessionsTest(unittest.TestCase):
         sid = self.native_thread(cwd=str(link))
         self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": None, "cwd": str(self.work)}
         value = self.request("GET", "/sessions/" + sid)[1]
-        self.assertTrue(value["liveOnTerminal"])
-        self.assertEqual(self.prompt(sid)[0], 409)
+        self.assertFalse(value["liveOnTerminal"])
+        status, response = self.prompt(sid)
+        self.assertEqual(status, 409)
+        self.assertEqual(response["error"]["code"], "terminal_owner_unknown")
+
+    def test_attach_keeps_the_new_session_separate_from_a_same_project_terminal(self):
+        (self.state / "codex-mode.txt").write_text("lazy-rollout")
+        sid = self.create()
+        self.processes[456] = {"ppid": 1, "backend": "codex", "nativeId": None, "cwd": str(self.work)}
+        self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["liveOnTerminal"])
+        route = "/sessions/" + sid + "/attach"
+        self.assertEqual(self.request("POST", route), (200, {"attached": True, "status": "started"}))
+        self.assertEqual(self.request("POST", route), (200, {"attached": True, "status": "already"}))
+        for _ in range(2):
+            self.assertEqual(self.prompt(sid)[0], 202)
+            self.done(sid)
+        self.assertNotIn(sid, self.bridge.codex.drafts)
+        self.assertEqual(self.request("DELETE", route), (200, {"detached": True, "status": "stopped"}))
+
+    def test_only_a_matching_rollout_writer_marks_a_thread_as_terminal_owned(self):
+        sid = self.native_thread()
+        daemon = {"ppid": 1, "backend": "codex", "server": True}
+        self.processes[456] = daemon
+        other = "/unused/rollout-2026-12-12T10-00-00-" + str(uuid.uuid4()) + ".jsonl"
+        target = "/unused/rollout-2026-12-12T10-00-00-" + sid[4:] + ".jsonl"
+        with mock.patch.object(rc, "process_open_files", return_value=[other]):
+            self.assertFalse(self.request("GET", "/sessions/" + sid)[1]["liveOnTerminal"])
+        daemon.pop("rollouts", None)
+        with mock.patch.object(rc, "process_open_files", return_value=[other, target]):
+            self.assertTrue(self.request("GET", "/sessions/" + sid + "?refresh=1")[1]["liveOnTerminal"])
+            self.assertEqual(self.request("POST", "/sessions/" + sid + "/attach")[0], 409)
+
+    def test_unused_attachment_expires_before_any_turn(self):
+        sid = self.native_thread()
+        self.bridge.idle_seconds = 0.1
+        self.assertEqual(self.request("POST", "/sessions/" + sid + "/attach")[0], 200)
+        self.assertIn(sid, self.bridge.codex.leases)
+        shared.wait_for(lambda: sid not in self.bridge.codex.leases, timeout=5,
+                        description="idle attachment lease to be released")
+        self.assertNotIn(sid, self.bridge.codex.loaded)
+        self.assertNotIn(sid, self.bridge.codex.attached)
+        self.assertNotIn(sid, self.bridge.runtimes)
 
     def test_unidentified_writer_blocks_only_the_same_working_directory(self):
         sid = self.create()

@@ -61,7 +61,7 @@ class CodexUnsupportedRetryTest(unittest.TestCase):
         # Notifications are not under test here; the real handlers need a full bridge.
         self.adapter.notification = lambda method, params: None
         self.adapter.request = lambda row: None
-        self.adapter.failed = lambda: None
+        self.adapter.failed = lambda rpc: None
         profile = {"installed": True, "version": rc.CODEX_MIN_VERSION, "binary": str(self.binary)}
         self.patches = [
             mock.patch.object(rc, "codex_profile", lambda *a, **k: dict(profile)),
@@ -100,9 +100,16 @@ class CodexUnsupportedRetryTest(unittest.TestCase):
     def test_cooldown_is_time_limited_not_a_permanent_latch(self):
         self.adapter.unsupported = True
         self.assertTrue(self.adapter.unsupported)
+        self.adapter.unsupported = False
         with mock.patch.object(rc, "CODEX_UNSUPPORTED_COOLDOWN", 0):
             self.adapter.unsupported = True
             self.assertFalse(self.adapter.unsupported)
+
+    def test_requests_during_cooldown_do_not_extend_it(self):
+        self.adapter.unsupported = True
+        deadline = self.adapter._unsupported_until
+        self.adapter.unsupported = True
+        self.assertEqual(self.adapter._unsupported_until, deadline)
 
     def test_closed_rpc_is_replaced_instead_of_failing_forever(self):
         rpc = self.adapter.connect()

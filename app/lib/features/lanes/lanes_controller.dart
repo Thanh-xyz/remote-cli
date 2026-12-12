@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/connection/connection_manager.dart';
@@ -39,6 +40,7 @@ import 'session_preferences.dart';
 import 'session_completion.dart';
 import 'assistant_response.dart';
 import 'opencode_idle_archive.dart';
+import 'session_tree.dart';
 import 'session_tree_guard.dart';
 import 'project_directories.dart';
 
@@ -124,7 +126,7 @@ final visibleLanesProvider = Provider.family<LaneState, String>((
 
   return state.copyWith(
     lanes: {
-      for (final lane in state.listedLanes)
+      for (final lane in withSessionAncestors(state, state.listedLanes))
         if (!registry.isEphemeral(lane.id, title: lane.title))
           lane.id: withOutbox(lane),
     },
@@ -162,12 +164,14 @@ class LanesController extends Notifier<LaneState> {
   final _transitions = StreamController<LaneTransition>.broadcast(sync: true);
   final _restoringPinned = <String>{};
   final _completionChecks = <String, String>{};
+  final _completionBlocked = <String, (AgentSessionState?, DateTime?)>{};
   final _archiveSupport = <OpencodeClient, Future<bool>>{};
   bool _completionScheduled = false;
   bool _completing = false;
   final _resumingCompleted = <String>{};
   final _handoffArchives = <String, OpencodeSession>{};
   Timer? _treePresence;
+  Timer? _treeRefresh;
   final _responseReads = <String, Future<void>>{};
   final _responseReadVersions = <String, String>{};
   List<OpencodeSession> _historyCandidates = const [];
@@ -317,6 +321,7 @@ class LanesController extends Notifier<LaneState> {
       _staleMonitor?.stop();
       _idleArchiver?.stop();
       _treePresence?.cancel();
+      _treeRefresh?.cancel();
       unawaited(_subscription?.cancel());
       unawaited(_bridgeSubscription?.cancel());
       unawaited(_opencodeBridgeSubscription?.cancel());
@@ -368,6 +373,10 @@ class LanesController extends Notifier<LaneState> {
             true) {
       return false;
     }
+    if (_completionBlocked[lane.id] ==
+        (lane.sessionState, lane.lastActivityAt)) {
+      return false;
+    }
     return canAutoCompleteSession(
       lane,
       preferences.flags((serverId: serverId, sessionId: lane.key)),
@@ -406,6 +415,18 @@ class LanesController extends Notifier<LaneState> {
         final previousCheck = _completionChecks[lane.id];
         try {
           await _completeSession(lane, generation, version);
+        } on RcBridgeException catch (error) {
+          if (_current(generation) &&
+              const {
+                'session_busy',
+                'session_children_open',
+                'terminal_busy',
+              }.contains(error.code)) {
+            _completionBlocked[lane.id] = (
+              lane.sessionState,
+              lane.lastActivityAt,
+            );
+          }
         } catch (_) {
           // A fresh event/snapshot retries. Never spin on an unavailable CLI.
         } finally {
@@ -640,6 +661,8 @@ class LanesController extends Notifier<LaneState> {
     _idleArchiver?.stop();
     _treePresence?.cancel();
     _treePresence = null;
+    _treeRefresh?.cancel();
+    _treeRefresh = null;
     _sseRecovery?.close();
     _sseRecovery = null;
     _unregisterBridgeProbe?.call();
@@ -663,6 +686,7 @@ class LanesController extends Notifier<LaneState> {
     _buffer = null;
     _refreshAgain = false;
     _completionChecks.clear();
+    _completionBlocked.clear();
     _archiveSupport.clear();
     state = state.copyWith(
       isLoading: false,
@@ -754,6 +778,11 @@ class LanesController extends Notifier<LaneState> {
       _bridgeHealth?.stop();
       _bridgeHealth = BridgeHealthMonitor(
         probe: bridge.probeHealth,
+        interval: const Duration(minutes: 1),
+        shouldProbe: () {
+          final lifecycle = WidgetsBinding.instance.lifecycleState;
+          return lifecycle == null || lifecycle == AppLifecycleState.resumed;
+        },
         // Same factory as the stale-lane monitor: tests swap it for a dormant timer.
         timerFactory: ref.read(staleLaneTimerFactoryProvider),
         onUnresponsive: (unresponsive) {
@@ -1133,8 +1162,42 @@ class LanesController extends Notifier<LaneState> {
     event = _protectHandoffArchive(event);
     _buffer?.add(event);
     final before = state;
-    state = apply(state, event);
+    final next = apply(state, event);
+    final changedId = event.sessionID;
+    final previous = before.lanes[changedId];
+    final updatedLane = next.lanes[changedId];
+    if (_completionBlocked.isNotEmpty &&
+        previous != null &&
+        (previous.status != updatedLane?.status ||
+            previous.archivedAt != updatedLane?.archivedAt ||
+            previous.sessionState != updatedLane?.sessionState)) {
+      final ready = _completionBlocked.keys
+          .where(
+            (id) =>
+                id == previous.id ||
+                belongsToSession(id, previous.id, before.sessionParents),
+          )
+          .toList();
+      for (final id in ready) {
+        _completionBlocked.remove(id);
+        _completionChecks.remove(id);
+      }
+    }
+    state = next;
     final updated = state.lanes[event.sessionID];
+    final client = _client;
+    if ((event.type == 'session.created' || event.type == 'session.updated') &&
+        updated != null &&
+        before.lanes[updated.id]?.directory != updated.directory &&
+        client is MultiAgentClient &&
+        client.bridge.displaySessionTree) {
+      _treeRefresh?.cancel();
+      _treeRefresh = Timer(const Duration(milliseconds: 250), () {
+        if (ref.mounted && identical(_client, client)) {
+          unawaited(refresh(silent: true));
+        }
+      });
+    }
     if (updated != null &&
         (before.lanes[updated.id]?.lastAssistantResponse !=
                 updated.lastAssistantResponse ||
@@ -1612,6 +1675,9 @@ class LanesController extends Notifier<LaneState> {
                 projectId: lane.projectId,
                 projectRoot: lane.projectRoot,
                 backend: lane.backend,
+                parentSessionId: lane.parentSessionId,
+                treeParentId: lane.treeParentId,
+                treeParentVerified: lane.treeParentVerified,
                 updatedAt: lane.updatedAt,
                 archivedAt: lane.archivedAt,
               ),
@@ -1664,6 +1730,51 @@ class LanesController extends Notifier<LaneState> {
         );
         return order != 0 ? order : b.id.compareTo(a.id);
       });
+    var displayParents = state.displayParents;
+    if (client is MultiAgentClient && client.bridge.displaySessionTree) {
+      try {
+        final rows = await client.bridge.sessionDisplayParents([
+          for (final session in recent.take(1024))
+            {
+              ...relationRef(relationId(session.backend.name, session.id)),
+              'directory': session.directory,
+              'title': session.title,
+              'explicitParent':
+                  session.parentSessionId != null ||
+                  session.parentId != null ||
+                  session is AccountSession &&
+                      session.source.parentSessionId != null,
+            },
+        ]);
+        displayParents = {
+          for (final row in rows)
+            _displayReference(row['child']): _displayReference(row['parent']),
+        };
+      } catch (_) {
+        // Keep last known display edges on transport failure.
+      }
+    }
+    final byRelation = {
+      for (final session in recent)
+        relationId(session.backend.name, session.id): session,
+    };
+    final parentRelations = <String>{...displayParents.values};
+    for (final session in recent) {
+      final wire = session is AccountSession ? session.toJson() : null;
+      final parent =
+          jsonString(wire?['treeParentId']) ??
+          session.treeParentId ??
+          jsonString(wire?['parentSessionId']) ??
+          session.parentSessionId ??
+          session.parentId;
+      if (parent != null) {
+        parentRelations.add(parentRelationId(session.backend, parent));
+      }
+    }
+    final parentIds = {
+      for (final key in parentRelations)
+        if (byRelation[key] case final session?) session.id,
+    };
     final sessions = [
       for (final session in recent)
         // Subagent rows are hidden and must not use up the account's window.
@@ -1681,6 +1792,7 @@ class LanesController extends Notifier<LaneState> {
                 ) <=
                 50 ||
             protectedIds.contains(session.id) ||
+            parentIds.contains(session.id) ||
             (session is AccountSession &&
                 const {
                   AgentSessionState.running,
@@ -1783,6 +1895,7 @@ class LanesController extends Notifier<LaneState> {
       activityAt: activityAt,
     );
     snapshot = snapshot.copyWith(
+      displayParents: displayParents,
       lanes: {
         for (final lane in snapshot.lanes.values)
           lane.id: lane.copyWith(
@@ -2101,4 +2214,14 @@ class LanesController extends Notifier<LaneState> {
     await client.abort(lane.id, directory: lane.directory);
     if (!_current(generation)) return;
   }
+}
+
+String _displayReference(Object? value) {
+  final ref = jsonObject(value);
+  final backend = AgentBackendId.parse(ref['backend']);
+  final id = jsonString(ref['id']);
+  if (backend == null || id == null || id.isEmpty) {
+    throw const FormatException('Quan hệ phiên không hợp lệ.');
+  }
+  return relationId(backend.name, id);
 }
