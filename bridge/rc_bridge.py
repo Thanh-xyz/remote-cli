@@ -8398,18 +8398,25 @@ class LiveSessionWatcher:
 
     def _run(self):
         delay = self.interval
+        next_full_tick = time.monotonic() + delay
         while not self.bridge.closed.is_set():
-            self.wake.wait(delay)
+            woken = self.wake.wait(min(self.interval, max(0, next_full_tick - time.monotonic())))
             self.wake.clear()
             if self.bridge.closed.is_set():
                 break
             started = time.monotonic()
             try:
-                changed = self._tick()
-                if changed or self.interval != self.INTERVAL or self.bridge.bus.has_listeners():
-                    delay = self.interval
+                has_listeners = self.bridge.bus.has_listeners()
+                if not woken and not has_listeners and started < next_full_tick:
+                    self._tick(registry_only=True)
                 else:
-                    delay = min(self.IDLE_MAX_INTERVAL, max(self.IDLE_INTERVAL, delay * 2))
+                    next_full_tick = started + self.interval
+                    changed = self._tick()
+                    if changed or self.interval != self.INTERVAL or has_listeners:
+                        delay = self.interval
+                    else:
+                        delay = min(self.IDLE_MAX_INTERVAL, max(self.IDLE_INTERVAL, delay * 2))
+                    next_full_tick = time.monotonic() + delay
             except Exception:
                 pass
             elapsed = time.monotonic() - started
@@ -8433,7 +8440,7 @@ class LiveSessionWatcher:
     def _opencode_match(name):
         return bool(re.fullmatch(r"ses_[\w-]+\.json", name))
 
-    def _specs(self):
+    def _specs(self, registry_only=False):
         specs = []
         with self.bridge.lock:
             accounts = dict(self.bridge.accounts)
@@ -8441,10 +8448,13 @@ class LiveSessionWatcher:
             if account.get("hidden"):
                 continue
             config = Path(account["configDir"])
-            specs.append({"kind": "claude:" + aid, "root": config / "projects", "depth": 1,
-                          "match": self._claude_transcript_match, "backend": "claude", "account": aid})
+            if not registry_only:
+                specs.append({"kind": "claude:" + aid, "root": config / "projects", "depth": 1,
+                              "match": self._claude_transcript_match, "backend": "claude", "account": aid})
             specs.append({"kind": "claude-registry:" + aid, "root": config / "sessions", "depth": 0,
                           "match": self._claude_registry_match, "backend": "claude", "account": aid})
+        if registry_only:
+            return specs
         home = self.bridge.home
         codex_home = getattr(self.bridge.codex, "codex_home", None) or os.environ.get("CODEX_HOME")
         codex_root = Path(codex_home) if codex_home else home / ".codex"
@@ -8463,9 +8473,10 @@ class LiveSessionWatcher:
                 break
         return specs
 
-    def _tick(self):
+    def _tick(self, registry_only=False):
         changed = bool(self.hints)
-        specs = self._specs()
+        # Keep discovering Claude background sessions while full scans are idle.
+        specs = self._specs(registry_only=registry_only)
         for spec in specs:
             entry = self.state.setdefault(spec["kind"], {"dirs": {}, "files": {}, "primed": False})
             baseline = not entry["primed"]
@@ -8496,8 +8507,9 @@ class LiveSessionWatcher:
                     entry["files"][name] = (info.st_mtime_ns, info.st_size)
                     self._handle(spec, Path(name), info)
                     changed = True
-        self._process_hints()
-        self._supersede()
+        if not registry_only:
+            self._process_hints()
+            self._supersede()
         return changed
 
     def _supersede(self):

@@ -308,12 +308,22 @@ class HeadlessTest(unittest.TestCase):
             self.bridge.refresh_snapshot(True)
             self.assertEqual(ps.call_count, 2)
         self.assertEqual(self.bridge.scan_interval, 300)
-        event = mock.Mock()
-        event.wait.side_effect = [False, True]
-        with mock.patch.object(self.bridge, "closed", event), mock.patch.object(self.bridge, "refresh_snapshot") as refresh:
-            self.bridge._scan_tick()
-            event.wait.assert_called_with(300)
-            refresh.assert_called_once_with(refresh=True)
+        scanner = object.__new__(rc.Bridge)
+        scanner.scan_interval = self.bridge.scan_interval
+        scanner.closed = threading.Event()
+        scanner.archive_batches = scanner.archive_input = None
+        scanner._archive_tick = mock.Mock()
+        scanner.refresh_snapshot = mock.Mock(side_effect=lambda **_: scanner.closed.set())
+        scanner.scan_wake = mock.Mock()
+        real_clock = rc.time
+        caller = threading.get_ident()
+        ticks = iter((0, 0, 300, 300))
+        clock = mock.Mock(wraps=real_clock)
+        clock.monotonic.side_effect = lambda: next(ticks) if threading.get_ident() == caller else real_clock.monotonic()
+        with mock.patch.object(rc, "time", clock):
+            scanner._scan_tick()
+        scanner.scan_wake.wait.assert_called_once_with(300)
+        scanner.refresh_snapshot.assert_called_once_with(refresh=True)
 
     def test_agy_and_opencode_run_use_process_signals_and_server_fallback(self):
         self.open_bridge()

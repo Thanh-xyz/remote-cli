@@ -351,6 +351,12 @@ class AntigravityImageTest(unittest.TestCase):
                 finally:
                     release.set()
                 discovery.result(timeout=5)
+            if not live_downgrade:
+                # The live send initialized later than the in-flight discovery.
+                # Keep its result until a fresh probe observes the new capability.
+                self.assertTrue(self.bridge.agy.capabilities["imageInput"])
+                self.bridge.agy.profile_at = None
+                self.bridge.agy.profile()
             self.assertFalse(self.bridge.agy.capabilities["imageInput"])
             self.assertTrue(self.bridge.agy.capabilities["permissions"])
             code, body = self.send(sid, [image], pid="after-refresh")
