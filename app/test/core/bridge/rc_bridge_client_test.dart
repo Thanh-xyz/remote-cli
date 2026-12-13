@@ -49,6 +49,23 @@ void main() {
     unawaited(request.response.close());
   }
 
+  test('force close tree follows bridge capability on reconnect', () async {
+    var supported = true;
+    server.listen((request) {
+      respond(request, {
+        'version': '1.5.4',
+        'pid': 1,
+        'backends': [],
+        if (supported) 'forceCloseTree': true,
+      });
+    });
+    await client.info();
+    expect(client.forceCloseTree, isTrue);
+    supported = false;
+    await client.info();
+    expect(client.forceCloseTree, isFalse);
+  });
+
   test(
     'force archive sends only archived and force and keeps the warning',
     () async {

@@ -1896,9 +1896,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           .read(sessionCleanupProvider)
           .forceArchive(entry.key, entry.lane);
       if (!mounted) return;
-      _message(
-        warning == null ? 'Đã đóng phiên. Lịch sử vẫn được giữ.' : 'Đã lưu trữ phiên nhưng chưa xác định được tiến trình để dừng. Hãy kiểm tra terminal.',
-      );
+      _message(switch (warning) {
+        null => 'Đã đóng phiên. Lịch sử vẫn được giữ.',
+        'tree_close_incomplete' => 'Đã lưu trữ phiên cha. Một số tiến trình trong cây chưa xác nhận đã dừng.',
+        _ => 'Đã lưu trữ phiên nhưng chưa xác định được tiến trình để dừng. Hãy kiểm tra terminal.',
+      });
     } catch (error) {
       if (mounted) {
         _message(

@@ -194,19 +194,23 @@ class SessionCleanupService {
   Future<String?> forceArchive(SessionKey key, Lane lane) async {
     final current =
         ref.read(allBackendLanesProvider(key.serverId)).lanes[lane.key] ?? lane;
-    final client = sessionClientFor(
-      ref.read(laneClientProvider(key.serverId)),
-      current,
-    );
+    final shared = ref.read(laneClientProvider(key.serverId));
+    final client = sessionClientFor(shared, current);
     if (client == null) throw StateError('Server chưa kết nối.');
     if (!capabilitiesFor(client, current.id).forceArchive) {
       throw StateError('Server cũ chưa hỗ trợ đóng phiên.');
     }
     if (current.backend == AgentBackendId.opencode) {
-      try {
-        await client.abort(current.id, directory: current.directory);
-      } catch (_) {
-        // The turn may already be gone; archive still has to proceed.
+      final bridge = shared is MultiAgentClient ? shared.bridge : null;
+      final closed = bridge?.forceCloseTree == true
+          ? await bridge!.archiveSession(current.id, true, force: true)
+          : null;
+      if (closed == null || closed.warning != null) {
+        try {
+          await client.abort(current.id, directory: current.directory);
+        } catch (_) {
+          // The turn may already be gone; archive still has to proceed.
+        }
       }
       await ref
           .read(lanesControllerProvider(key.serverId).notifier)
@@ -214,7 +218,7 @@ class SessionCleanupService {
       await ref
           .read(sessionPreferencesProvider.notifier)
           .setFlags(key, archived: false);
-      return null;
+      return closed?.warning;
     }
     if (client is! BridgeSessionClient) {
       throw StateError('Server cũ chưa hỗ trợ đóng phiên.');
