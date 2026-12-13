@@ -19,6 +19,11 @@ class BridgePromptException extends OpencodeHttpException {
   final String userMessage;
 }
 
+class BridgeArchiveException extends StateError {
+  BridgeArchiveException(this.session, String message) : super(message);
+  final OpencodeSession session;
+}
+
 // Adapter to the app's normalized session/message contract. Wire IDs stay local
 // to the daemon; all app identities include the backend, including permission IDs.
 class BridgeSessionClient extends OpencodeClient
@@ -261,9 +266,14 @@ class BridgeSessionClient extends OpencodeClient
       throw StateError('Bridge chưa hỗ trợ thao tác này.');
     }
     final archived = await bridge.archiveSession(local(id), !restore);
-    if (archived.hasErrors) throw StateError(sessionChildrenOpenMessage);
     final session = normalizeSession(archived);
+    // Partial success still changes the server tree. Invalidate both caches
+    // before reporting errors so the next list reflects the actual archive.
+    bridge.expirePageCache();
     _snapshot = null;
+    if (archived.hasErrors) {
+      throw BridgeArchiveException(session, archived.archiveFailureMessage);
+    }
     return session;
   }
 
@@ -806,18 +816,22 @@ class BridgeSessionClient extends OpencodeClient
       ])
         if (request.input[key] is String) request.input[key] as String,
     ],
-    'metadata': request.input,
+    'metadata': {
+      ...request.input,
+      if (request.automationReason != null)
+        'automationReason': request.automationReason,
+    },
   };
 
   Future<BridgeAutomationState> automationState(String sessionId) =>
-      bridge.sessionAutomation(local(sessionId));
+      bridge.sessionAutomation(scoped(local(sessionId)));
 
   Future<BridgeAutomationState> setAutomation(
     String sessionId, {
     required bool? autoAccess,
     required bool? autoMerge,
   }) => bridge.setSessionAutomation(
-    local(sessionId),
+    scoped(local(sessionId)),
     autoAccess: autoAccess,
     autoMerge: autoMerge,
   );
@@ -1016,10 +1030,15 @@ class BridgeSessionClient extends OpencodeClient
             );
           }
         }
+      case 'permission.automated':
       case 'permission.resolved':
         yield normalized('permission.replied', {
           'requestID': scoped(data['id'] as String),
           'reply': data['decision'],
+          if (event.type == 'permission.automated') ...{
+            'automatic': true,
+            'label': data['label'],
+          },
         });
     }
   }

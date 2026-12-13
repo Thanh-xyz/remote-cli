@@ -470,6 +470,9 @@ class ChatController extends Notifier<ChatState> {
           jsonString(event.properties['requestID']) ??
               jsonString(event.properties['id']) ??
               '',
+          automaticLabel: event.properties['automatic'] == true
+              ? event.properties['label'] as String? ?? 'công cụ'
+              : null,
         );
       }
       final automation = ref.read(sessionAutomationProvider(key));
@@ -1427,6 +1430,7 @@ class ChatController extends Notifier<ChatState> {
     final data = ref.read(handoffRepositoryProvider).asData?.value;
     if (state.busy ||
         state.requests.isNotEmpty ||
+        ref.read(sessionAutomationProvider(key)).pending.isNotEmpty ||
         !state.canReply ||
         _sends.isNotEmpty ||
         handoff?.transferring == true ||
