@@ -37,7 +37,7 @@ import time
 import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
@@ -46,7 +46,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -10225,7 +10225,7 @@ class Bridge:
             self.mark_session_closed(sid)
         elif not archived:
             self.clear_session_closed(sid)
-        backend = "codex" if sid.startswith("cdx:") else "antigravity" if sid.startswith("agy:") else "claude"
+        backend = self._session_backend(sid)
         self.session_links.observe(self.relation_key(backend, sid), archived, self.clock())
         # Create/close/archive/rename all reach here or emit session.*; either way the
         # next list command must not see a page cached before the change.
@@ -12869,6 +12869,7 @@ class Bridge:
                       "scriptSha256": SCRIPT_SHA256,
                       "managedBridge": MANAGED_BRIDGE,
                       "displaySessionTree": True,
+                      "forceCloseTree": True,
                       "guardedUpgrade": True,
                       **self.login_session,
                       "diagnostics": diagnostics, "scannedAt": self.scanned_at, "processSignals": True,
@@ -15059,9 +15060,10 @@ class Bridge:
             found[pid] = row
         return found
 
-    def _force_stop_external(self, session):
+    def _force_stop_external(self, session, processes=None):
         """Stop only external CLI processes bound to this exact session; return a warning flag."""
-        processes = process_snapshot()
+        if processes is None:
+            processes = process_snapshot()
         if not getattr(processes, "available", True):
             return bool(session.get("liveOnTerminal") or session.get("liveKind") ==
                         "headless" or session.get("id") in self.process_live)
@@ -15080,7 +15082,7 @@ class Bridge:
                     session.get("liveKind") == "headless")
         return bool((live and not stopped) or stopped < len(candidates))
 
-    def _force_mark_archive(self, sid):
+    def _force_mark_archive(self, sid, fallback=None):
         with self.lock:
             self.check_open()
             closed_at = time.time()
@@ -15094,7 +15096,12 @@ class Bridge:
             for snapshot in self.signal_snapshots.values():
                 if isinstance(snapshot[1], dict):
                     snapshot[1].pop(native, None)
-            current = self.session(sid, check_recovery=False)
+            if fallback is None:
+                current = self.session(sid, check_recovery=False)
+            else:
+                current = dict(fallback, status="idle", state="idle", liveOnTerminal=False)
+                current.pop("liveKind", None)
+                current.pop("waitingFor", None)
             flag = self.flag(sid)
             self.set_archive(sid, True, self.activity_time(current, flag), manual=True, native=False)
             self.db.execute("UPDATE session_flags SET force_closed_at=? WHERE id=?", (closed_at, sid))
@@ -15103,8 +15110,8 @@ class Bridge:
             self.bus.emit("session.updated", sid, current, current["backend"])
             return current
 
-    def _force_close_descendants(self, session):
-        """Close every recorded descendant bottom-up; leave ancestors on failure."""
+    def _force_close_descendants(self, session, strict=True):
+        """Close every recorded descendant bottom-up."""
         key = self.relation_key(session["backend"], session["id"])
         try:
             pairs = self.session_links.descendants(key)
@@ -15113,6 +15120,7 @@ class Bridge:
             return [{"code": "relation_unknown", "message": "Không đọc được quan hệ phiên."}]
         parent_of = {child: parent for child, parent in pairs}
         blocked, errors = set(), []
+        processes = process_snapshot() if pairs and not strict else None
 
         def block(child):
             while child:
@@ -15122,63 +15130,134 @@ class Bridge:
         for child, _parent in pairs:
             if child in blocked:
                 continue
-            sid = child.split(":", 1)[1]
             ref = ref_json(child)
-            if (ref["backend"] == "claude" and
-                    re.fullmatch(UUID_PATTERN, ref["id"].rsplit(":", 1)[-1]) and
-                    self._transcriptless_child_closed(child) is True):
-                continue
+            sid = ref["id"]
+            if ref["backend"] == "codex" and not sid.startswith("cdx:"):
+                sid = "cdx:" + sid
             # Claude's own subagents run inside the parent process; their ids are
             # not sessions, so there is nothing separate to close and no error.
-            if re.search(r":agent-[\w-]+$", sid):
+            if ref["backend"] == "claude" and re.search(r":agent-[\w-]+$", sid):
                 continue
             try:
-                if self.flag(sid).get("archived"):
+                if (strict and ref["backend"] == "claude" and
+                        re.fullmatch(UUID_PATTERN, sid.rsplit(":", 1)[-1]) and
+                        self._transcriptless_child_closed(child) is True):
                     continue
-                self.force_archive(sid, cascade=False)
+                sid = self.session_id(sid)
+                if self._session_backend(sid) != ref["backend"]:
+                    raise ApiError(409, "invalid_relationship", "ID phiên con không khớp CLI.")
+                with self.lock:
+                    if self.flag(sid).get("archived") and sid not in self.process_live and sid not in self.runtimes:
+                        continue
+                closed = self.force_archive(sid, cascade=False, allow_missing=not strict,
+                                            processes=processes)
                 if not self.flag(sid).get("archived"):
                     raise ApiError(409, "child_close_failed", "Không đóng được phiên con.")
+                if not strict and closed.get("warning"):
+                    errors.append({"code": closed["warning"]})
             except Exception as error:
-                block(child)
-                ref = ref_json(child)
+                if strict:
+                    block(child)
+                else:
+                    log_internal_error(self.log, "sessions.force_archive_child_error", error)
                 errors.append({"backend": ref["backend"], "id": ref["id"],
                                "code": getattr(error, "code", "child_close_failed"),
                                "message": getattr(error, "message", "Không đóng được phiên con.")})
         return errors
 
-    def force_archive(self, sid, cascade=True):
+    def _force_session(self, sid, allow_missing):
+        try:
+            return self.session(sid, check_recovery=False), False
+        except ApiError as error:
+            if error.status != 404 or error.code != "session_not_found":
+                raise
+            backend = self._session_backend(sid)
+            if backend == "codex":
+                stored = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+                if stored:
+                    return json.loads(stored[0]), True
+            if not allow_missing:
+                raise
+            return {"id": sid, "backend": backend, "title": "", "directory": "",
+                    "createdAt": now(), "updatedAt": now()}, True
+
+    def _force_archive_opencode(self, session):
+        """Interrupt and archive one verified OpenCode session through its local server."""
+        base = os.environ.get("RC_OPENCODE_URL", "http://127.0.0.1:4096").rstrip("/")
+        sid = session["id"]
+        directory = session.get("directory")
+        for prefix, interrupt in (("", "abort"), ("/api", "interrupt")):
+            api = base + prefix + "/session/" + sid
+            location = "location[directory]" if prefix else "directory"
+            query = "?" + urlencode({location: directory}) if directory else ""
+            try:
+                with urlopen(api + query, timeout=2) as response:
+                    row = json.load(response)
+                row = row.get("data", row)
+                if row.get("id") != sid:
+                    continue
+            except HTTPError as error:
+                if error.code in (404, 405):
+                    continue
+                return False
+            except (OSError, ValueError, AttributeError):
+                return False
+            directory = row.get("directory") or directory
+            query = "?" + urlencode({location: directory}) if directory else ""
+            stopped = True
+            try:
+                with urlopen(Request(api + "/" + interrupt + query, method="POST"), timeout=3):
+                    pass
+            except OSError:
+                stopped = False
+            body = {"archived": True} if prefix else {"time": {"archived": int(time.time() * 1000)}}
+            try:
+                request = Request(api + query, encode(body).encode(), {"Content-Type": "application/json"},
+                                  method="PATCH")
+                with urlopen(request, timeout=3):
+                    pass
+                with urlopen(api + query, timeout=2) as response:
+                    row = json.load(response)
+                row = row.get("data", row)
+                return bool(stopped and row.get("id") == sid and
+                            (row.get("archived") or (row.get("time") or {}).get("archived")))
+            except (OSError, ValueError, AttributeError):
+                return False
+        return False
+
+    def force_archive(self, sid, cascade=True, allow_missing=False, processes=None):
         sid = self.session_id(sid)
+        with self.lock:
+            session, missing = self._force_session(sid, allow_missing)
+        sid = session["id"]
         # Closing a parent also stops its unreadable background children.
         self._stop_background_children(sid)
-        if cascade:
-            with self.lock:
-                root = self.session(sid, check_recovery=False)
-            errors = self._force_close_descendants(root)
-            if errors:
-                result = dict(root)
-                result["archived"] = bool(self.flag(root["id"]).get("archived"))
-                result["errors"] = errors
-                return result
+        child_warnings = self._force_close_descendants(session, strict=False) if cascade else []
         if sid.startswith("cdx:"):
             with self.lock:
-                session = self.session(sid, check_recovery=False)
                 self.reject_permissions(sid, "Phiên Codex đã được đóng.", cancelled=True)
-            warning = self._force_stop_external(session)
-            with self.codex.checked():
-                self.codex.force_archive(sid)
-            current = self._force_mark_archive(sid)
+            warning = self._force_stop_external(session, processes=processes)
+            if not missing:
+                with self.codex.checked():
+                    self.codex.force_archive(sid)
+            else:
+                with self.lock:
+                    runtime = self.runtimes.pop(sid, None)
+                    if runtime is not None:
+                        runtime.stop()
+                    self.codex.forget_loaded(sid)
+            current = self._force_mark_archive(sid, fallback=session)
         else:
             with self.lock:
-                session = self.session(sid, check_recovery=False)
-                sid = session["id"]
-                account = self.account_for(session)
+                claude = session["backend"] == "claude"
+                account = self.account_for(session) if claude else None
                 native = session.get("nativeId") or sid.split(":")[-1]
                 runtime = self.runtimes.get(sid)
                 if runtime is not None:
                     runtime.stopping = True
                 self.reject_permissions(sid, "Phiên đã được đóng.", cancelled=True)
             # May run `claude agents --json`; never under Bridge.lock.
-            background = self.bg_attachments.is_background(account, native, session)
+            background = claude and self.bg_attachments.is_background(account, native, session)
             try:
                 for row in self.terminal_queue.rows(sid):
                     if row["state"] == "queued":
@@ -15205,13 +15284,17 @@ class Bridge:
                 # Never SIGTERM the daemon/bg-spare; ask Claude to stop only this id.
                 warning = not self.bg_attachments.stop(session)
             else:
-                warning = self._force_stop_external(session)
-            current = self._force_mark_archive(sid)
+                warning = self._force_stop_external(session, processes=processes)
+            if session["backend"] == "opencode":
+                warning |= not self._force_archive_opencode(session)
+            current = self._force_mark_archive(sid, fallback=session if missing else None)
         result = dict(current)
-        if warning:
+        if child_warnings:
+            result["warning"] = "tree_close_incomplete"
+        elif warning:
             result["warning"] = "process_not_identified"
         self.log.info("sessions.force_archive backend=%s warning=%s",
-                      current.get("backend", "-"), warning and "process_not_identified" or "-")
+                      current.get("backend", "-"), result.get("warning", "-"))
         return result
 
     def complete_session(self, sid, expected=None, fresh=False):

@@ -1,5 +1,7 @@
 """122: manual force archive stops only the exact session process, then archives."""
 import contextlib
+import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -30,7 +32,11 @@ class ForceArchiveTest(unittest.TestCase):
 
     def session(self, live=False, backend="claude"):
         native = str(uuid.uuid4())
-        sid = native if backend == "opencode" else self.bridge.default_account + ":" + native
+        prefix = {"opencode": "ses_", "codex": "cdx:", "antigravity": "agy:",
+                  "claude": self.bridge.default_account + ":"}[backend]
+        sid = prefix + native
+        if backend == "opencode":
+            native = sid
         value = {"id": sid, "backend": backend, "title": "Fixture", "directory": str(self.work),
                  "createdAt": rc.now(), "updatedAt": rc.now(), "nativeId": native,
                  "origin": "app", "status": "busy" if live else "idle",
@@ -211,6 +217,102 @@ class ForceArchiveTest(unittest.TestCase):
         force.assert_called_once_with(sid)
         self.assertTrue(self.flag(sid)["archived"])
         self.assertNotIn("warning", result)
+
+    def test_force_cascades_across_backends_in_child_first_order(self):
+        claude, _ = self.session()
+        opencode, _ = self.session(backend="opencode")
+        codex, _ = self.session(backend="codex")
+        antigravity, _ = self.session(backend="antigravity")
+        tree = (("claude", claude), ("opencode", opencode),
+                ("codex", codex), ("antigravity", antigravity))
+        for parent, child in zip(tree, tree[1:]):
+            self.bridge.session_links.add(self.bridge.relation_key(*parent),
+                                          self.bridge.relation_key(*child))
+        codex_row = json.loads(self.bridge.db.execute("SELECT value FROM sessions WHERE id=?",
+                                                      (codex,)).fetchone()[0])
+        with mock.patch.object(self.bridge.codex, "session", return_value=codex_row), \
+                mock.patch.object(self.bridge.codex, "force_archive") as close_codex, \
+                mock.patch.object(self.bridge, "_force_archive_opencode", return_value=True) as close_opencode, \
+                mock.patch.object(self.bridge, "_force_mark_archive", wraps=self.bridge._force_mark_archive) as mark:
+            result = self.bridge.archive(claude, {"archived": True, "force": True})
+        self.assertEqual([call.args[0] for call in mark.call_args_list],
+                         [antigravity, codex, opencode, claude])
+        close_codex.assert_called_once_with(codex)
+        self.assertEqual(close_opencode.call_args.args[0]["id"], opencode)
+        self.assertTrue(result["archived"])
+        self.assertNotIn("errors", result)
+        self.assertNotIn("warning", result)
+
+    def test_force_archives_parent_with_missing_antigravity_descendant(self):
+        parent, _ = self.session()
+        children = ["agy:" + str(uuid.uuid4()) for _ in range(47)]
+        self.bridge.session_links.add_many(
+            (self.bridge.relation_key("claude", parent), self.bridge.relation_key("antigravity", child))
+            for child in children)
+        result = self.bridge.archive(parent, {"archived": True, "force": True})
+        self.assertTrue(result["archived"])
+        self.assertNotIn("errors", result)
+        self.assertNotIn("warning", result)
+        for child in children:
+            self.assertTrue(self.flag(child)["archived"])
+            self.assertIsNone(self.bridge.db.execute("SELECT 1 FROM sessions WHERE id=?", (child,)).fetchone())
+
+    def test_force_continues_up_tree_when_native_child_cannot_be_stopped(self):
+        parent, _ = self.session()
+        child, _ = self.session(backend="antigravity")
+        grandchild, _ = self.session(backend="codex")
+        self.bridge.session_links.add(self.bridge.relation_key("claude", parent),
+                                      self.bridge.relation_key("antigravity", child))
+        self.bridge.session_links.add(self.bridge.relation_key("antigravity", child),
+                                      self.bridge.relation_key("codex", grandchild))
+        with mock.patch.object(self.bridge.codex, "session", side_effect=rc.codex_protocol_error()):
+            result = self.bridge.archive(parent, {"archived": True, "force": True})
+        self.assertTrue(result["archived"])
+        self.assertNotIn("errors", result)
+        self.assertEqual(result["warning"], "tree_close_incomplete")
+        self.assertTrue(self.flag(child)["archived"])
+        self.assertFalse(self.flag(grandchild).get("archived"))
+
+    def test_force_archives_stale_codex_bridge_record_without_native_thread(self):
+        sid, _ = self.session(backend="codex")
+        missing = rc.ApiError(404, "session_not_found", "Missing native thread")
+        with mock.patch.object(self.bridge.codex, "session", side_effect=missing), \
+                mock.patch.object(self.bridge.codex, "force_archive") as close_codex:
+            result = self.bridge.archive(sid, {"archived": True, "force": True})
+        close_codex.assert_not_called()
+        self.assertTrue(result["archived"])
+        self.assertEqual(result["id"], sid)
+        self.assertFalse(result["liveOnTerminal"])
+
+    def test_force_archives_native_opencode_v1_and_v2(self):
+        sid = "ses_" + uuid.uuid4().hex
+        for v2 in (False, True):
+            with self.subTest(v2=v2):
+                calls = []
+                archived = False
+
+                def request(req, timeout):
+                    nonlocal archived
+                    calls.append(req)
+                    if isinstance(req, str):
+                        if v2 and "/api/" not in req:
+                            raise rc.HTTPError(req, 404, "not found", {}, None)
+                        row = {"id": sid, "directory": str(self.work)}
+                        if v2:
+                            row = {"data": dict(row, archived=archived)}
+                        elif archived:
+                            row["time"] = {"archived": 1}
+                        return io.BytesIO(json.dumps(row).encode())
+                    if req.get_method() == "PATCH":
+                        body = json.loads(req.data)
+                        archived = body.get("archived") is True if v2 else body["time"]["archived"] > 0
+                    return io.BytesIO(b"{}")
+
+                with mock.patch.object(rc, "urlopen", side_effect=request):
+                    self.assertTrue(self.bridge._force_archive_opencode({"id": sid}))
+                interrupt = calls[-3]
+                self.assertEqual(interrupt.get_method(), "POST")
+                self.assertIn("/interrupt?" if v2 else "/abort?", interrupt.full_url)
 
 
 if __name__ == "__main__":

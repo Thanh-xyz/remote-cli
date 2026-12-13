@@ -61,6 +61,7 @@ class RcBridgeClient {
   DateTime? scannedAt;
   bool processSignals = false;
   bool displaySessionTree = false;
+  bool forceCloseTree = false;
   int? autoArchiveMinutes;
   Future<void>? _scanning;
   String? _codexRecoveryRequested;
@@ -220,6 +221,7 @@ class RcBridgeClient {
     );
     processSignals = json['processSignals'] == true;
     displaySessionTree = json['displaySessionTree'] == true;
+    forceCloseTree = json['forceCloseTree'] == true;
     var info = BridgeInfo.fromJson(json);
     final codex = info.backends.where((row) => row.id == 'codex').firstOrNull;
     if (codex?.capabilities?.prompt == true &&
@@ -848,6 +850,10 @@ class RcBridgeClient {
         ? const Duration(seconds: 90)
         : path.endsWith('/handoff-packet')
         ? const Duration(seconds: 135)
+        : method == 'PATCH' &&
+              path.startsWith('/sessions/') &&
+              body?['force'] == true
+        ? const Duration(seconds: 90)
         : path.endsWith('/messages')
         ? historyReadTimeout
         : null,
