@@ -769,6 +769,23 @@ def _opencode_supports_server_flag(binary):
         return False
 
 
+def _opencode_v2_password():
+    """Read OPENCODE_PASSWORD from env or the user-only state file written by remote-cli."""
+    password = os.environ.get("OPENCODE_PASSWORD") or os.environ.get("OPENCODE_SERVER_PASSWORD")
+    if password:
+        return password
+    path = os.path.expanduser("~/.local/state/remote-cli/opencode-v2.password")
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        with open(path, "r", encoding="utf-8") as stream:
+            value = stream.read().strip()
+        return value or None
+    except OSError:
+        return None
+
+
 def attach_opencode(binary, arguments):
     """OpenCode shares the server session through its own attach/--server; nothing is typed."""
     if arguments and not arguments[0].startswith("-") and not os.path.isdir(arguments[0]):
@@ -776,10 +793,12 @@ def attach_opencode(binary, arguments):
     if any(value in ("-v", "--version", "-h", "--help") for value in arguments):
         os.execv(binary, ["opencode"] + arguments)
     url = os.environ.get("RCC_OPENCODE_URL") or "http://127.0.0.1:4096"
+    auth_required = False
     try:
         urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url + "/global/health", timeout=3).close()
-    except urllib.error.HTTPError:
-        pass  # The server answered, for example by asking for its password.
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            auth_required = True
     except (OSError, ValueError):
         sys.stderr.write("rcc: không thấy server OpenCode tại %s. Mở app để khởi động server, "
                          "hoặc chạy `command opencode` nếu không cần điều khiển từ app.\n" % url)
@@ -800,6 +819,27 @@ def attach_opencode(binary, arguments):
             word in ("--server", "--standalone") or word.startswith("--server=")
             for word in arguments
         )
+        if not has_server:
+            if not auth_required:
+                try:
+                    urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                        url + "/api/v2/session", timeout=3
+                    ).close()
+                except urllib.error.HTTPError as error:
+                    if error.code == 401:
+                        auth_required = True
+                except (OSError, ValueError):
+                    pass
+            if auth_required:
+                password = _opencode_v2_password()
+                if password:
+                    os.environ["OPENCODE_PASSWORD"] = password
+                else:
+                    sys.stderr.write(
+                        "rcc: server OpenCode tại %s yêu cầu OPENCODE_PASSWORD (cập nhật app iOS mới "
+                        "để tự lưu mật khẩu); tạm mở OpenCode cục bộ.\n" % url
+                    )
+                    os.execv(binary, ["opencode"] + arguments + [directory])
         prefix = ["opencode"] if has_server else ["opencode", "--server", url]
         os.execv(binary, prefix + arguments + [directory])
     os.execv(binary, ["opencode", "attach", url, "--dir", directory] + arguments)

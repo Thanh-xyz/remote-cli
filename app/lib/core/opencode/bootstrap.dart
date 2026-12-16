@@ -762,7 +762,10 @@ done
     final script =
         'IFS= read -r OPENCODE_SERVER_PASSWORD || exit 1; '
         'export OPENCODE_SERVER_PASSWORD; '
-        'mkdir -p ~/.local/state/remote-cli && cd ~ && '
+        'umask 077; '
+        'mkdir -p ~/.local/state/remote-cli && '
+        'printf "%s\\n" "\$OPENCODE_SERVER_PASSWORD" > ~/.local/state/remote-cli/opencode-v2.password && '
+        'cd ~ && '
         '(PATH=${shellQuote(directory)}:"\$PATH" nohup ${shellQuote(binary)} '
         'serve --hostname 127.0.0.1 --port $opencodeRemotePort '
         '>> ~/.local/state/remote-cli/opencode.log 2>&1 < /dev/null &)';
