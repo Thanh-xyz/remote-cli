@@ -749,6 +749,7 @@ class RcBridgeClient {
     List<BridgeAttachment> attachments = const [],
     String? model,
     bool confirmActive = false,
+    bool queueIfBusy = false,
   }) async => BridgePromptReceipt.fromJson(
     bridgeObject(
       await request(
@@ -761,6 +762,7 @@ class RcBridgeClient {
             'attachments': [for (final image in attachments) image.toJson()],
           'model': ?model,
           if (confirmActive) 'confirmActive': true,
+          if (queueIfBusy) 'queueIfBusy': true,
         },
       ),
     ),

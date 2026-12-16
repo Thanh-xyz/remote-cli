@@ -611,6 +611,7 @@ class BridgeSessionClient extends OpencodeClient
               ? model?.modelId
               : null,
           confirmActive: confirmed,
+          queueIfBusy: attachments.isEmpty,
         );
         if (!receipt.accepted) {
           throw const RcBridgeException(
