@@ -234,6 +234,18 @@ class LiveSessionsTest(unittest.TestCase):
                                       if e["type"] == "message.refresh" and e["sessionId"] == sid])
         self.assertEqual(refreshed[0]["backend"], "opencode")
 
+    def test_antigravity_recent_transcript_blocks_concurrent_prompt(self):
+        conv_id = str(uuid.uuid4())
+        logs = self.home / ".gemini/antigravity-cli/brain" / conv_id / ".system_generated/logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_text('{"role":"user","text":"from pc"}\n')
+        session = {"id": "agy:" + conv_id, "backend": "antigravity",
+                   "liveOnTerminal": False, "status": "idle", "state": "idle"}
+        with self.assertRaises(rc.ApiError) as raised:
+            self.bridge.check_external_prompt(session, {})
+        self.assertEqual(raised.exception.status, 409)
+        self.assertEqual(raised.exception.code, "terminal_busy")
+
 
 if __name__ == "__main__":
     unittest.main()

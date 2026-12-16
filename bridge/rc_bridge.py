@@ -13822,17 +13822,39 @@ class Bridge:
         except OSError:
             return False
 
+    def antigravity_transcript_busy(self, session):
+        native = self.agy.conversation(session["id"])
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return False
+        path = (self.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            return time.time() - path.stat().st_mtime < 10
+        except OSError:
+            return False
+
     def check_external_prompt(self, session, body):
         if (session["backend"] == "claude" and session.get("liveOnTerminal") and
                 session.get("liveKind") != "headless" and
                 (session.get("state") in ("running", "waiting") or self.terminal_transcript_busy(session))):
             raise ApiError(409, "terminal_busy", "Terminal đang xử lý — chờ xong mới gửi được.")
+        if (session["backend"] == "antigravity" and
+                session.get("liveKind") != "headless" and
+                ((session.get("liveOnTerminal") and session.get("state") in ("running", "waiting")) or
+                 self.antigravity_transcript_busy(session))):
+            raise ApiError(409, "terminal_busy",
+                           "Antigravity trên terminal PC đang xử lý — chờ xong hoặc đóng terminal PC để tránh mất tin nhắn.")
         if ((session.get("liveOnTerminal") or session.get("liveKind") == "headless" or
               session["backend"] == "claude" and not self.legacy_projects and session["status"] == "active")
                 and body.get("confirmActive") is not True):
-            raise ApiError(409, "session_active", (
-                "Phiên đang do workflow điều khiển — gửi có thể ghi chồng transcript. Vẫn gửi?"
-                if session.get("liveKind") == "headless" else "Tiếp quản phiên đang mở ở terminal?"))
+            if session["backend"] == "antigravity" and session.get("liveKind") != "headless":
+                message = ("Antigravity đang mở ở terminal PC — gửi từ app khi terminal còn mở "
+                           "có thể ghi đè tin nhắn PC. Đóng terminal PC trước hoặc xác nhận tiếp quản?")
+            elif session.get("liveKind") == "headless":
+                message = "Phiên đang do workflow điều khiển — gửi có thể ghi chồng transcript. Vẫn gửi?"
+            else:
+                message = "Tiếp quản phiên đang mở ở terminal?"
+            raise ApiError(409, "session_active", message)
 
     def live_hint(self, request):
         if request.get("op") != "opened":
