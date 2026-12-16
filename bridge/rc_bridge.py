@@ -9630,6 +9630,17 @@ class Bridge:
                     self.db.execute("ALTER TABLE session_flags ADD COLUMN " + name + " " + kind)
             self.db.execute("UPDATE session_flags SET archive_activity=? WHERE archived=1 AND archive_activity IS NULL",
                             (time.time(),))
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS prompt_queue ("
+                "seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "session TEXT NOT NULL,"
+                "id TEXT NOT NULL,"
+                "text TEXT NOT NULL,"
+                "model TEXT,"
+                "digest TEXT NOT NULL,"
+                "created REAL NOT NULL,"
+                "UNIQUE(session, id))"
+            )
             self.db.commit()
         with self.lock:
             self.force_closed = {row[0]: row[1] for row in self.db.execute(
@@ -13931,6 +13942,74 @@ class Bridge:
                          turnEnded=state in ("finished", "stopped"))
             self.db.execute("UPDATE sessions SET value=? WHERE id=?", (encode(value), sid))
             self.db.commit()
+        if state in ("finished", "idle") and status == "idle":
+            if self.db.execute("SELECT 1 FROM prompt_queue WHERE session=? LIMIT 1", (sid,)).fetchone():
+                self.schedule_prompt_queue_drain(sid)
+
+    def enqueue_prompt(self, sid, backend, pid, text, model, digest):
+        existing = self.db.execute(
+            "SELECT digest FROM prompt_queue WHERE session=? AND id=?", (sid, pid)
+        ).fetchone()
+        if existing:
+            if existing[0] != digest:
+                raise ApiError(409, "id_conflict", "ID đã được dùng cho nội dung khác.")
+            return {"id": pid, "accepted": True, "duplicate": True, "queued": True}
+        count = self.db.execute(
+            "SELECT COUNT(*) FROM prompt_queue WHERE session=?", (sid,)
+        ).fetchone()[0]
+        if count >= 20:
+            raise ApiError(409, "queue_full", "Hàng đợi tin nhắn đã đầy (tối đa 20 tin).")
+        self.db.execute(
+            "INSERT INTO prompt_queue (session, id, text, model, digest, created) VALUES (?,?,?,?,?,?)",
+            (sid, pid, text, model, digest, time.time()),
+        )
+        self.db.commit()
+        return {"id": pid, "accepted": True, "duplicate": False, "queued": True}
+
+    def clear_prompt_queue(self, sid):
+        self.db.execute("DELETE FROM prompt_queue WHERE session=?", (sid,))
+        self.db.commit()
+
+    def schedule_prompt_queue_drain(self, sid):
+        if self.closed.is_set():
+            return
+        threading.Thread(target=self._drain_prompt_queue, args=(sid,), daemon=True).start()
+
+    def _drain_prompt_queue(self, sid):
+        deadline = time.monotonic() + 8
+        while not self.closed.is_set():
+            with self.lock:
+                if self.closed.is_set():
+                    return
+                closing = self.completion_closures.get(sid)
+                if closing is None:
+                    runtime = self.runtimes.get(sid)
+                    if runtime and (runtime.status == "busy" or runtime.stopping):
+                        return
+                    row = self.db.execute(
+                        "SELECT seq, id, text, model FROM prompt_queue WHERE session=? ORDER BY seq LIMIT 1",
+                        (sid,),
+                    ).fetchone()
+                    if not row:
+                        return
+                    seq, pid, text, model = row
+                    self.db.execute("DELETE FROM prompt_queue WHERE seq=?", (seq,))
+                    self.db.commit()
+                    try:
+                        session = self.session(sid)
+                        self._prompt(
+                            session,
+                            {"id": pid, "text": text, "model": model, "confirmActive": True, "queueIfBusy": True},
+                            pid,
+                            text,
+                            model,
+                            (),
+                        )
+                    except Exception as error:
+                        self.log.info("prompt_queue.drain_failed session=%s error=%s", sid.split(":")[-1][:8], type(error).__name__)
+                    return
+            if not closing.wait(max(0, deadline - time.monotonic())):
+                return
 
     def recovery_protected(self, session):
         sid = session["id"]
@@ -16922,7 +17001,7 @@ class Bridge:
         sid, backend = session["id"], session["backend"]
         if backend == "codex":
             with self.codex.checked():
-                return self.codex_prompt(session, pid, text, model, images)
+                return self.codex_prompt(session, pid, text, model, images, queue_if_busy=body.get("queueIfBusy") is True)
         if backend == "claude" and self.account_for(session) in self.logging_out:
             raise ApiError(409, "account_busy", "Tài khoản đang đăng xuất. Hãy chờ rồi thử lại.")
         if backend == "claude" and self.accounts[self.account_for(session)]["hidden"]:
@@ -16949,6 +17028,8 @@ class Bridge:
         if runtime and (runtime.status == "busy" or runtime.stopping):
             if runtime.stopping:
                 raise ApiError(503, "interrupt_failed", "Chưa xác nhận được lượt đã dừng; tin nhắn được giữ để thử lại.")
+            if body.get("queueIfBusy") is True and not images and not compaction:
+                return self.enqueue_prompt(sid, backend, pid, text, model, digest)
             raise ApiError(409, "session_busy", "Session đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
         self.check_external_prompt(session, body)
         if backend == "claude":
@@ -17054,7 +17135,7 @@ class Bridge:
         return {"id": pid, "accepted": True, "duplicate": False,
                 "recovered": session.get("recoveryPromptId") == pid}
 
-    def codex_prompt(self, session, pid, text, model, images):
+    def codex_prompt(self, session, pid, text, model, images, queue_if_busy=False):
         sid = session["id"]
         payload = [text, model]
         if images:
@@ -17067,6 +17148,8 @@ class Bridge:
             return {"id": pid, "accepted": True, "duplicate": True}
         runtime = self.runtimes.get(sid)
         if runtime and (runtime.status == "busy" or runtime.stopping):
+            if not runtime.stopping and queue_if_busy and not images:
+                return self.enqueue_prompt(sid, "codex", pid, text, model, digest)
             raise ApiError(409, "session_busy", "Phiên Codex đang chạy; hãy chờ hoặc dừng lượt hiện tại.")
         models = self.codex.models()
         selected = next((row for row in models if row["model"] == model), None) if model else next(
@@ -17112,9 +17195,12 @@ class Bridge:
     def interrupt(self, sid):
         sid = self.session_id(sid)
         if sid.startswith("cdx:"):
+            with self.lock:
+                self.clear_prompt_queue(sid)
             with self.codex.checked():
                 return self.codex.interrupt(sid)
         with self.lock:
+            self.clear_prompt_queue(sid)
             session = self.session(sid)
             runtime = self.runtimes.get(sid)
             closing = self.completion_closures.get(sid)
