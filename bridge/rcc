@@ -55,6 +55,7 @@ class Draft:
     def __init__(self):
         self.dirty = False
         self.entered = False  # Enter was pressed; waiting for proof that it submitted.
+        self.entered_at = None
         self.in_paste = False
         self.pending = b""  # The start of a sequence split across two reads.
         self.known_state = False  # The CLI has reported idle/busy (or waiting) at least once.
@@ -90,26 +91,28 @@ class Draft:
                 kind, length = parsed
                 data = data[length:]
                 if kind == "dirty":
-                    self.dirty, self.entered = True, False
+                    self.dirty, self.entered, self.entered_at = True, False, None
                 elif kind == "enter":
                     self.entered = self.dirty and idle
+                    self.entered_at = time.monotonic() if self.entered else None
                 elif kind == "clear" and idle:
-                    self.dirty = self.entered = False
+                    self.dirty, self.entered, self.entered_at = False, False, None
                 # "noop" and "keep" leave the draft exactly as it was.
             elif data[:1] == b"\x03":
                 # Ctrl-C clears the box only while idle; during a turn it interrupts.
                 if idle:
-                    self.dirty = self.entered = False
+                    self.dirty, self.entered, self.entered_at = False, False, None
                 data = data[1:]
             elif data[:1] == b"\r":
                 # Enter may pick a menu entry or answer a card instead of sending.
                 self.entered = self.dirty and idle
+                self.entered_at = time.monotonic() if self.entered else None
                 data = data[1:]
             elif data[:1] in (b"\x7f", b"\x08"):
                 # Backspace/Delete only edit text that is already there.
                 data = data[1:]
             else:
-                self.dirty, self.entered = True, False
+                self.dirty, self.entered, self.entered_at = True, False, None
                 data = data[1:]
 
     def _escape(self, data, idle):
@@ -239,8 +242,14 @@ class Draft:
 
     def observe(self, state):
         # A turn that starts after Enter is the proof that the draft was sent.
-        if self.entered and state == "busy":
+        # If a quick turn already finished before the next status poll, clear
+        # the submitted draft once Enter has settled for >= 2s in idle state.
+        if self.entered and (
+            state == "busy"
+            or (state == "idle" and self.entered_at is not None and time.monotonic() - self.entered_at >= 2.0)
+        ):
             self.dirty = self.entered = False
+            self.entered_at = None
 
 
 def claude_status(value):
@@ -399,12 +408,46 @@ def peer_uid(connection):
     return struct.unpack_from("=II", data)[1]
 
 
+def agy_state(started_at, last_output_at, explicit_session=None):
+    """Infer idle/busy and active conversation UUID for an rcc-wrapped agy terminal."""
+    brain = os.path.expanduser("~/.gemini/antigravity-cli/brain")
+    session = explicit_session
+    transcript_mtime = None
+    if session:
+        path = os.path.join(brain, session, ".system_generated", "logs", "transcript.jsonl")
+        try:
+            transcript_mtime = os.stat(path).st_mtime
+        except OSError:
+            transcript_mtime = None
+    else:
+        best_id, best_mtime = None, None
+        try:
+            for name in os.listdir(brain):
+                if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", name):
+                    continue
+                path = os.path.join(brain, name, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    mtime = os.stat(path).st_mtime
+                except OSError:
+                    continue
+                if mtime >= started_at - 1.0 and (best_mtime is None or mtime > best_mtime):
+                    best_id, best_mtime = name, mtime
+        except OSError:
+            pass
+        session, transcript_mtime = best_id, best_mtime
+    recent_output = time.monotonic() - last_output_at < 2.0
+    recent_transcript = transcript_mtime is not None and (time.time() - transcript_mtime) < 2.0
+    return ("busy" if (recent_output or recent_transcript) else "idle"), session
+
+
 class Wrapper:
     def __init__(self, backend, pid, master, stdin, stdout, directory, config, session=None):
         self.backend, self.pid, self.master = backend, pid, master
         self.stdin, self.stdout, self.config = stdin, stdout, config
         self.session = session
         self.draft = Draft()
+        self.started_at = time.time()
+        self.last_output_at = time.monotonic()
         self.path = os.path.join(directory, "%d.sock" % pid)
         self.meta = os.path.join(directory, "%d.json" % pid)
         self.server = None
@@ -480,7 +523,6 @@ class Wrapper:
                     pass
 
     def state(self):
-        # agy has no trusted idle/permission signal yet, so it is never typed into.
         if self.backend == "claude":
             state, session = claude_state(self.config, self.pid)
             if self.session:
@@ -488,6 +530,8 @@ class Wrapper:
                 if session != self.session:
                     state = claude_state_for_session(self.config, self.session)
                 session = self.session
+        elif self.backend == "agy":
+            state, session = agy_state(self.started_at, self.last_output_at, self.session)
         else:
             state, session = "unknown", None
         self.draft.observe(state)
@@ -516,6 +560,7 @@ class Wrapper:
                 raise
             data = b""
         if data:
+            self.last_output_at = time.monotonic()
             self.write_all(self.stdout, data)
         else:
             self.alive = False
@@ -573,12 +618,12 @@ class Wrapper:
         if operation == "status":
             state, session = self.state()
             return {"ok": True, "state": state, "draft": self.draft.dirty, "session": session,
-                    "backend": self.backend, "injectable": True if self.backend == "claude" else None}
+                    "backend": self.backend, "injectable": True if self.backend in ("claude", "agy") else None}
         if operation == "send" and isinstance(request.get("text"), str):
-            if self.backend != "claude":
+            if self.backend not in ("claude", "agy"):
                 return {"ok": False, "error": "unsupported_backend", "typed": False}
             return self.send(request["text"])
-        if operation == "interrupt" and self.backend == "claude":
+        if operation == "interrupt" and self.backend in ("claude", "agy"):
             return self.interrupt()
         return {"ok": False, "error": "bad_request"}
 

@@ -5626,6 +5626,7 @@ class AntigravityAdapter:
         self.capabilities = {"sessions": True, "prompt": True, "interrupt": True, "models": False,
                              "stream": False, "resume": False, "permissions": False,
                              "history": True, "permissionMode": "configured-rules", "imageInput": False,
+                             "terminalQueue": True,
                              "compact": False,
                              "compactReason": "Antigravity chưa xác minh được lệnh nén context qua ACP/stream-json.",
                              "imageInputReason": "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."}
@@ -7502,7 +7503,7 @@ class TerminalQueue:
                     path.unlink()
                     path.with_suffix(".sock").unlink()
                     continue
-                if value["backend"] == "claude" and value["protocol"] == self.PROTOCOL:
+                if value["backend"] in ("claude", "agy") and value["protocol"] == self.PROTOCOL:
                     found.append(dict(value, socket=path.with_suffix(".sock")))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
@@ -7510,22 +7511,47 @@ class TerminalQueue:
 
     def find(self, session):
         """(socket, status) of the one terminal that runs this exact session, else None."""
-        if session.get("backend") != "claude":
-            return None
-        native = session.get("nativeId", session["id"].split(":")[-1])
-        config = os.path.realpath(self.bridge.accounts[self.bridge.account_for(session)]["configDir"])
-        matches = []
-        for terminal in self.terminals():
-            if os.path.realpath(str(terminal.get("configDir"))) != config:
-                continue
-            try:
-                status = self.call(terminal["socket"], op="status")
-            except (OSError, ValueError):
-                continue
-            if status.get("ok") and status.get("session") == native:
-                matches.append((terminal["socket"], status))
-        # Two terminals on one session: there is no telling which one the user means.
-        return matches[0] if len(matches) == 1 else None
+        backend = session.get("backend")
+        if backend == "claude":
+            native = session.get("nativeId", session["id"].split(":")[-1])
+            config = os.path.realpath(self.bridge.accounts[self.bridge.account_for(session)]["configDir"])
+            matches = []
+            for terminal in self.terminals():
+                if terminal.get("backend") != "claude":
+                    continue
+                if os.path.realpath(str(terminal.get("configDir"))) != config:
+                    continue
+                try:
+                    status = self.call(terminal["socket"], op="status")
+                except (OSError, ValueError):
+                    continue
+                if status.get("ok") and status.get("session") == native:
+                    matches.append((terminal["socket"], status))
+            # Two terminals on one session: there is no telling which one the user means.
+            return matches[0] if len(matches) == 1 else None
+        if backend == "antigravity":
+            native = self.bridge.agy.conversation(session["id"])
+            if not native:
+                return None
+            session_dir = session.get("directory")
+            session_real = os.path.realpath(session_dir) if isinstance(session_dir, str) and session_dir else None
+            matches = []
+            for terminal in self.terminals():
+                if terminal.get("backend") != "agy":
+                    continue
+                try:
+                    status = self.call(terminal["socket"], op="status")
+                except (OSError, ValueError):
+                    continue
+                if not status.get("ok"):
+                    continue
+                if status.get("session") == native:
+                    matches.append((terminal["socket"], status))
+                elif (status.get("session") is None and session_real and
+                      os.path.realpath(str(terminal.get("cwd", ""))) == session_real):
+                    matches.append((terminal["socket"], status))
+            return matches[0] if len(matches) == 1 else None
+        return None
 
     def rows(self, sid):
         return [{"id": row[0], "text": row[1], "state": row[2], "error": row[3], "createdAt": row[4],
@@ -7672,6 +7698,13 @@ class TerminalQueue:
                                           (state, error, seq, expected)).rowcount
 
     def transcript(self, session):
+        if session.get("backend") == "antigravity":
+            native = self.bridge.agy.conversation(session["id"])
+            if not native:
+                return None
+            path = (self.bridge.home / ".gemini" / "antigravity-cli" / "brain" /
+                    native / ".system_generated" / "logs" / "transcript.jsonl")
+            return path if path.exists() else None
         files = self.bridge.file_accounts[self.bridge.account_for(session)]
         native = files.find(session.get("nativeId", session["id"].split(":")[-1]))
         return Path(native[1]) if native else None
@@ -7710,6 +7743,10 @@ class TerminalQueue:
                         row = json.loads(raw)
                         if compact and self.compact_acknowledged(row):
                             return True
+                        if row.get("type") == "USER_INPUT" and isinstance(row.get("content"), str):
+                            if wanted in " ".join(row["content"].split()):
+                                return True
+                            continue
                         if row.get("type") != "user" or row.get("isSidechain"):
                             continue
                         content = row["message"]["content"]
