@@ -86,6 +86,9 @@ void main() {
       if (command == RcBridgeBootstrap.uploadCommand) {
         return execOutput('unchanged ${'a' * 64}');
       }
+      if (command == RcBridgeBootstrap.launchAgentCheckCommand) {
+        return execOutput('');
+      }
       expect(command, RcBridgeBootstrap.healthCommand);
       expect(command, contains('/info?auth=false'));
       return execOutput('${jsonEncode(metadata)}\n200');
