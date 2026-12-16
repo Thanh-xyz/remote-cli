@@ -14,7 +14,7 @@ concurrency:
 jobs:
   build-ios:
     name: Analyze & Build iOS IPA
-    runs-on: macos-latest
+    runs-on: macos-14
     timeout-minutes: 20
     defaults:
       run:
