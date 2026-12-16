@@ -5626,6 +5626,7 @@ class AntigravityAdapter:
         self.capabilities = {"sessions": True, "prompt": True, "interrupt": True, "models": False,
                              "stream": False, "resume": False, "permissions": False,
                              "history": True, "permissionMode": "configured-rules", "imageInput": False,
+                             "terminalQueue": True,
                              "compact": False,
                              "compactReason": "Antigravity chưa xác minh được lệnh nén context qua ACP/stream-json.",
                              "imageInputReason": "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."}
@@ -7502,7 +7503,7 @@ class TerminalQueue:
                     path.unlink()
                     path.with_suffix(".sock").unlink()
                     continue
-                if value["backend"] == "claude" and value["protocol"] == self.PROTOCOL:
+                if value["backend"] in ("claude", "agy") and value["protocol"] == self.PROTOCOL:
                     found.append(dict(value, socket=path.with_suffix(".sock")))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
@@ -7510,22 +7511,47 @@ class TerminalQueue:
 
     def find(self, session):
         """(socket, status) of the one terminal that runs this exact session, else None."""
-        if session.get("backend") != "claude":
-            return None
-        native = session.get("nativeId", session["id"].split(":")[-1])
-        config = os.path.realpath(self.bridge.accounts[self.bridge.account_for(session)]["configDir"])
-        matches = []
-        for terminal in self.terminals():
-            if os.path.realpath(str(terminal.get("configDir"))) != config:
-                continue
-            try:
-                status = self.call(terminal["socket"], op="status")
-            except (OSError, ValueError):
-                continue
-            if status.get("ok") and status.get("session") == native:
-                matches.append((terminal["socket"], status))
-        # Two terminals on one session: there is no telling which one the user means.
-        return matches[0] if len(matches) == 1 else None
+        backend = session.get("backend")
+        if backend == "claude":
+            native = session.get("nativeId", session["id"].split(":")[-1])
+            config = os.path.realpath(self.bridge.accounts[self.bridge.account_for(session)]["configDir"])
+            matches = []
+            for terminal in self.terminals():
+                if terminal.get("backend") != "claude":
+                    continue
+                if os.path.realpath(str(terminal.get("configDir"))) != config:
+                    continue
+                try:
+                    status = self.call(terminal["socket"], op="status")
+                except (OSError, ValueError):
+                    continue
+                if status.get("ok") and status.get("session") == native:
+                    matches.append((terminal["socket"], status))
+            # Two terminals on one session: there is no telling which one the user means.
+            return matches[0] if len(matches) == 1 else None
+        if backend == "antigravity":
+            native = self.bridge.agy.conversation(session["id"])
+            if not native:
+                return None
+            session_dir = session.get("directory")
+            session_real = os.path.realpath(session_dir) if isinstance(session_dir, str) and session_dir else None
+            matches = []
+            for terminal in self.terminals():
+                if terminal.get("backend") != "agy":
+                    continue
+                try:
+                    status = self.call(terminal["socket"], op="status")
+                except (OSError, ValueError):
+                    continue
+                if not status.get("ok"):
+                    continue
+                if status.get("session") == native:
+                    matches.append((terminal["socket"], status))
+                elif (status.get("session") is None and session_real and
+                      os.path.realpath(str(terminal.get("cwd", ""))) == session_real):
+                    matches.append((terminal["socket"], status))
+            return matches[0] if len(matches) == 1 else None
+        return None
 
     def rows(self, sid):
         return [{"id": row[0], "text": row[1], "state": row[2], "error": row[3], "createdAt": row[4],
@@ -7672,6 +7698,13 @@ class TerminalQueue:
                                           (state, error, seq, expected)).rowcount
 
     def transcript(self, session):
+        if session.get("backend") == "antigravity":
+            native = self.bridge.agy.conversation(session["id"])
+            if not native:
+                return None
+            path = (self.bridge.home / ".gemini" / "antigravity-cli" / "brain" /
+                    native / ".system_generated" / "logs" / "transcript.jsonl")
+            return path if path.exists() else None
         files = self.bridge.file_accounts[self.bridge.account_for(session)]
         native = files.find(session.get("nativeId", session["id"].split(":")[-1]))
         return Path(native[1]) if native else None
@@ -7710,6 +7743,10 @@ class TerminalQueue:
                         row = json.loads(raw)
                         if compact and self.compact_acknowledged(row):
                             return True
+                        if row.get("type") == "USER_INPUT" and isinstance(row.get("content"), str):
+                            if wanted in " ".join(row["content"].split()):
+                                return True
+                            continue
                         if row.get("type") != "user" or row.get("isSidechain"):
                             continue
                         content = row["message"]["content"]
@@ -7807,6 +7844,12 @@ class TerminalQueue:
                 if reply.get("ok"):
                     if self.delivered(path, offset, text, compact=text == "/compact"):
                         self.mark(seq, "delivered")
+                        self.bridge.bus.emit(
+                            "message.refresh",
+                            sid,
+                            {"source": "terminal_queue"},
+                            session.get("backend", "claude"),
+                        )
                     elif text == "/compact":
                         # The command was typed exactly once. A slow native
                         # compaction is unknown, not a delivery failure.
@@ -8760,6 +8803,10 @@ class LiveSessionWatcher:
     def _opencode_match(name):
         return bool(re.fullmatch(r"ses_[\w-]+\.json", name))
 
+    @staticmethod
+    def _antigravity_transcript_match(name):
+        return name == "transcript.jsonl"
+
     def _specs(self, registry_only=False):
         specs = []
         with self.bridge.lock:
@@ -8783,6 +8830,10 @@ class LiveSessionWatcher:
         data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
         specs.append({"kind": "opencode", "root": data / "opencode" / "storage" / "session", "depth": 2,
                       "match": self._opencode_match, "backend": "opencode", "account": None})
+        agy_brain = home / ".gemini" / "antigravity-cli" / "brain"
+        if agy_brain.is_dir():
+            specs.append({"kind": "antigravity-transcript", "root": agy_brain, "depth": 3,
+                          "match": self._antigravity_transcript_match, "backend": "antigravity", "account": None})
         agy = os.environ.get("RC_AGY_HOME")
         roots = [Path(agy)] if agy else [home / name for name in
                 (".antigravity", ".config/antigravity", ".local/share/antigravity", ".local/state/antigravity")]
@@ -8914,6 +8965,16 @@ class LiveSessionWatcher:
         if kind == "opencode":
             match = re.fullmatch(r"(ses_[\w-]+)\.json", path.name)
             return match.group(1) if match else None
+        if kind == "antigravity-transcript":
+            native = self._antigravity_uuid(path)
+            return "agy:" + native if native else None
+        return None
+
+    @staticmethod
+    def _antigravity_uuid(path):
+        for part in reversed(path.parts[:-1]):
+            if re.fullmatch(UUID_PATTERN, part):
+                return part
         return None
 
     def _handle(self, spec, path, info):
@@ -8927,6 +8988,8 @@ class LiveSessionWatcher:
                 self._codex_file(path, info)
             elif kind == "opencode":
                 self._opencode_file(path, info)
+            elif kind == "antigravity-transcript":
+                self._antigravity_transcript(path, info)
             elif kind == "antigravity":
                 self._antigravity()
         except Exception:
@@ -8961,7 +9024,16 @@ class LiveSessionWatcher:
             value.pop("title", None)
         return value
 
-    def _emit(self, backend, sid, value, fingerprint):
+    def _emit_message_refresh(self, backend, sid, source="transcript"):
+        with self.bridge.lock:
+            if self.bridge.closed.is_set():
+                return
+            runtime = self.bridge.runtimes.get(sid)
+            if runtime is not None and (runtime.status == "busy" or runtime.stopping):
+                return
+        self.bridge.bus.emit("message.refresh", sid, {"source": source}, backend)
+
+    def _emit(self, backend, sid, value, fingerprint, emit_refresh=False):
         key = self._key(backend, sid)
         created = key not in self.known
         if not created and self.known.get(key) == fingerprint:
@@ -8972,6 +9044,8 @@ class LiveSessionWatcher:
         value = self._session_value(sid, value)
         self.bridge.bus.emit("session.created" if created else "session.updated",
                              sid, value, backend)
+        if emit_refresh and not created:
+            self._emit_message_refresh(backend, sid)
 
     def _claude_transcript(self, spec, path, info):
         aid = spec["account"]
@@ -9018,7 +9092,7 @@ class LiveSessionWatcher:
             self.bridge._note_session(value)
             value = self.bridge.classify_session(value, owned is not None,
                                                  tree_known=tree_known)
-        self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size))
+        self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size), emit_refresh=True)
         # A parent that arrives after its child resolves the edge now and
         # republishes the child instead of leaving it stuck at the root.
         for child_key in self.bridge._resolve_tree_pending(native):
@@ -9113,7 +9187,7 @@ class LiveSessionWatcher:
                 title = stored.get("title")
                 if isinstance(title, str) and not temporary_session_title(title):
                     value["title"] = title
-        self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size))
+        self._emit("claude", sid, value, (info.st_mtime_ns, info.st_size), emit_refresh=True)
 
     def _codex_file(self, path, info):
         match = re.search(UUID_PATTERN, path.name)
@@ -9133,7 +9207,7 @@ class LiveSessionWatcher:
         except Exception:
             return
         if isinstance(value, dict):
-            self._emit("codex", sid, value, (info.st_mtime_ns, info.st_size))
+            self._emit("codex", sid, value, (info.st_mtime_ns, info.st_size), emit_refresh=True)
 
     def _opencode_file(self, path, info):
         match = re.fullmatch(r"(ses_[\w-]+)\.json", path.name)
@@ -9193,7 +9267,20 @@ class LiveSessionWatcher:
             except Exception:
                 pass
         self._emit("opencode", sid, self.bridge.apply_lane_title(value),
-                   (info.st_mtime_ns, info.st_size))
+                   (info.st_mtime_ns, info.st_size), emit_refresh=True)
+
+    def _antigravity_transcript(self, path, info):
+        native = self._antigravity_uuid(path)
+        if not native:
+            return
+        with self.bridge.lock:
+            self.bridge.check_open()
+            row = self.bridge.db.execute(
+                "SELECT session FROM agy_sessions WHERE conversation=?", (native,)
+            ).fetchone()
+        sid = row[0] if row else "agy:" + native
+        self._emit_message_refresh("antigravity", sid)
+        self._antigravity()
 
     def _antigravity(self, baseline=False):
         with self.bridge.lock:
@@ -9210,7 +9297,7 @@ class LiveSessionWatcher:
             if baseline:
                 self.known.setdefault(self._key("antigravity", sid), fingerprint)
             else:
-                self._emit("antigravity", sid, value, fingerprint)
+                self._emit("antigravity", sid, value, fingerprint, emit_refresh=True)
 
     def _process_hints(self):
         now = time.monotonic()
@@ -13772,17 +13859,39 @@ class Bridge:
         except OSError:
             return False
 
+    def antigravity_transcript_busy(self, session):
+        native = self.agy.conversation(session["id"])
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return False
+        path = (self.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            return time.time() - path.stat().st_mtime < 10
+        except OSError:
+            return False
+
     def check_external_prompt(self, session, body):
         if (session["backend"] == "claude" and session.get("liveOnTerminal") and
                 session.get("liveKind") != "headless" and
                 (session.get("state") in ("running", "waiting") or self.terminal_transcript_busy(session))):
             raise ApiError(409, "terminal_busy", "Terminal đang xử lý — chờ xong mới gửi được.")
+        if (session["backend"] == "antigravity" and
+                session.get("liveKind") != "headless" and
+                ((session.get("liveOnTerminal") and session.get("state") in ("running", "waiting")) or
+                 self.antigravity_transcript_busy(session))):
+            raise ApiError(409, "terminal_busy",
+                           "Antigravity trên terminal PC đang xử lý — chờ xong hoặc đóng terminal PC để tránh mất tin nhắn.")
         if ((session.get("liveOnTerminal") or session.get("liveKind") == "headless" or
               session["backend"] == "claude" and not self.legacy_projects and session["status"] == "active")
                 and body.get("confirmActive") is not True):
-            raise ApiError(409, "session_active", (
-                "Phiên đang do workflow điều khiển — gửi có thể ghi chồng transcript. Vẫn gửi?"
-                if session.get("liveKind") == "headless" else "Tiếp quản phiên đang mở ở terminal?"))
+            if session["backend"] == "antigravity" and session.get("liveKind") != "headless":
+                message = ("Antigravity đang mở ở terminal PC — gửi từ app khi terminal còn mở "
+                           "có thể ghi đè tin nhắn PC. Đóng terminal PC trước hoặc xác nhận tiếp quản?")
+            elif session.get("liveKind") == "headless":
+                message = "Phiên đang do workflow điều khiển — gửi có thể ghi chồng transcript. Vẫn gửi?"
+            else:
+                message = "Tiếp quản phiên đang mở ở terminal?"
+            raise ApiError(409, "session_active", message)
 
     def live_hint(self, request):
         if request.get("op") != "opened":

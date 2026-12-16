@@ -120,6 +120,14 @@ class SseClient {
           if (!_closed && !_scope.closed && !operation.superseded) {
             _notifyTransportFailure();
           }
+        } on TimeoutException {
+          // A quiet SSE stream without heartbeats is not a broken SSH tunnel;
+          // SshKeepalive monitors tunnel health. Silently reopen the stream.
+          operation?.close();
+          if (_closed || _scope.closed || operation?.superseded == true) {
+            break;
+          }
+          continue;
         } catch (_) {
           operation?.close();
           // The app delegates to ConnectionManager; standalone clients may retry.
