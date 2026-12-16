@@ -134,11 +134,23 @@ class QueueTest(unittest.TestCase):
             self.settle()
             self.assertEqual((self.item()["state"], terminal.sent), ("queued", []))
         terminal.state, terminal.draft = "idle", False
-        self.settle()
-        self.settle()
-        self.assertEqual(terminal.sent, ["hello"])
-        self.assertEqual(self.item()["state"], "delivered")
-        self.assertEqual(self.add()["state"], "delivered")  # Same id is not queued twice.
+        channel = self.bridge.bus.subscribe()
+        try:
+            self.settle()
+            self.settle()
+            self.assertEqual(terminal.sent, ["hello"])
+            self.assertEqual(self.item()["state"], "delivered")
+            self.assertEqual(self.add()["state"], "delivered")  # Same id is not queued twice.
+            emitted = []
+            while not channel.empty():
+                emitted.append(channel.get_nowait())
+            self.assertTrue(any(
+                e["type"] == "message.refresh" and e["sessionId"] == self.sid
+                and e["data"].get("source") == "terminal_queue"
+                for e in emitted
+            ))
+        finally:
+            self.bridge.bus.unsubscribe(channel)
 
     def test_unconfirmed_or_half_typed_messages_are_never_retried(self):
         terminal = self.terminal()

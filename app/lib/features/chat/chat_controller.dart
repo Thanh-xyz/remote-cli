@@ -242,17 +242,26 @@ class ChatController extends Notifier<ChatState> {
       if (ref.mounted &&
           _client != null &&
           state.connected &&
-          !state.liveOnTerminal &&
-          state.liveKind != 'headless' &&
-          (state.busy || state.requests.isNotEmpty || state.synchronizing)) {
-        unawaited(
-          refresh(
-            silent: true,
-            recentLimit: 5,
-            includeHistory:
-                !_sseHealthy && !_failures.containsKey(_messageEndpoint),
-          ),
-        );
+          state.liveKind != 'headless') {
+        final liveTerminalActive =
+            state.liveOnTerminal &&
+            (state.busy ||
+                state.sessionState == AgentSessionState.running ||
+                !_sseHealthy);
+        final standardActive =
+            !state.liveOnTerminal &&
+            (state.busy || state.requests.isNotEmpty || state.synchronizing);
+        if (liveTerminalActive || standardActive) {
+          unawaited(
+            refresh(
+              silent: true,
+              recentLimit: liveTerminalActive ? 10 : 5,
+              includeHistory:
+                  liveTerminalActive ||
+                  (!_sseHealthy && !_failures.containsKey(_messageEndpoint)),
+            ),
+          );
+        }
       }
     });
   }
@@ -454,7 +463,7 @@ class ChatController extends Notifier<ChatState> {
         if (_refreshing != null) {
           _refreshAgain = true;
         } else {
-          unawaited(refresh());
+          unawaited(refresh(silent: true));
         }
         return;
       }

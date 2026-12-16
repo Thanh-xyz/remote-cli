@@ -935,6 +935,7 @@ class BridgeSessionClient extends OpencodeClient
         });
       case 'session.resume_failed':
         yield normalized(event.type, data);
+      case 'message.refresh':
       case 'session.compacted':
         yield normalized('message.refresh', {});
       case 'session.recovered':
