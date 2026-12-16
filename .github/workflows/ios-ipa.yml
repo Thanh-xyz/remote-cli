@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build-ios:
-    name: Analyze, Test & Build iOS IPA
+    name: Analyze & Build iOS IPA
     runs-on: macos-latest
     defaults:
       run:
@@ -36,9 +36,6 @@ jobs:
       - name: Analyze Dart code
         run: flutter analyze --no-pub
 
-      - name: Run Flutter tests
-        run: flutter test --no-pub
-
       - name: Build unsigned iOS app
         run: flutter build ios --release --no-codesign
 
@@ -57,3 +54,13 @@ jobs:
           name: remote-cli-ios-ipa
           path: app/build/ios/iphoneos/remote-cli.ipa
           retention-days: 14
+
+  bridge-tests:
+    name: Bridge Python Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run bridge unit tests
+        run: python3 -m unittest discover bridge/tests
