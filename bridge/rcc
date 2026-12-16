@@ -759,8 +759,18 @@ def run_detached(backend, arguments, session=None, binary=None):
     return 0
 
 
+def _opencode_supports_server_flag(binary):
+    """OpenCode v2 connects via `opencode --server <url> <dir>` instead of `attach --dir`."""
+    try:
+        result = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=3)
+        text = (result.stdout or "") + "\n" + (result.stderr or "")
+        return "--server" in text
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def attach_opencode(binary, arguments):
-    """OpenCode shares the server session through its own attach; nothing is typed."""
+    """OpenCode shares the server session through its own attach/--server; nothing is typed."""
     if arguments and not arguments[0].startswith("-") and not os.path.isdir(arguments[0]):
         os.execv(binary, ["opencode"] + arguments)  # A subcommand such as run or auth.
     if any(value in ("-v", "--version", "-h", "--help") for value in arguments):
@@ -785,6 +795,13 @@ def attach_opencode(binary, arguments):
             session = word.split("=", 1)[1]
     if session and re.fullmatch(r"ses_[A-Za-z0-9]+", session):
         notify_bridge("opencode", session, directory=directory)
+    if _opencode_supports_server_flag(binary):
+        has_server = any(
+            word in ("--server", "--standalone") or word.startswith("--server=")
+            for word in arguments
+        )
+        prefix = ["opencode"] if has_server else ["opencode", "--server", url]
+        os.execv(binary, prefix + arguments + [directory])
     os.execv(binary, ["opencode", "attach", url, "--dir", directory] + arguments)
 
 
