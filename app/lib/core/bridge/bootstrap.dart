@@ -76,52 +76,134 @@ class RcBridgeBootstrap {
   Future<bool>? _reauth;
   DateTime? _authBlockedUntil;
 
+  // Prefer Homebrew Python on macOS and validate it with a smoke test before
+  // using it. /usr/bin/python3 (Xcode's Python) is only a last resort.
+  static const _pythonResolver = r'''
+rc_python=
+rc_python_usable() {
+  rc_candidate="$1"
+  rc_min_major="$2"
+  rc_min_minor="$3"
+  rc_allow_fallback="$4"
+  [ -x "$rc_candidate" ] || return 1
+  if [ "$rc_allow_fallback" != fallback ]; then
+    case "$rc_candidate" in
+      /usr/bin/python3|/Applications/Xcode.app/*) return 1 ;;
+    esac
+  fi
+  if [ "$rc_candidate" = /usr/bin/python3 ] &&
+      [ "$(uname -s)" = Darwin ] &&
+      ! xcode-select -p >/dev/null 2>&1; then
+    return 1
+  fi
+  rc_version=$("$rc_candidate" --version 2>&1) || return 1
+  rc_version=$(printf '%s\n' "$rc_version" | sed -n 's/^Python \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p' | head -n 1)
+  [ -n "$rc_version" ] || return 1
+  rc_major=${rc_version%% *}
+  rc_minor=${rc_version#* }
+  if [ "$rc_major" -lt "$rc_min_major" ] ||
+      { [ "$rc_major" -eq "$rc_min_major" ] && [ "$rc_minor" -lt "$rc_min_minor" ]; }; then
+    return 1
+  fi
+  if [ "$rc_candidate" != /usr/bin/python3 ]; then
+    rc_real=$("$rc_candidate" -c 'import os, sys; print(os.path.realpath(sys.executable))' 2>/dev/null) || return 1
+    case "$rc_real" in
+      /Applications/Xcode.app/*) return 1 ;;
+    esac
+  fi
+  if ! "$rc_candidate" -c 'import select, sqlite3, ssl, zoneinfo, socket' >/dev/null 2>&1; then
+    if [ "$rc_major" -eq 3 ] && [ "$rc_minor" -lt 9 ]; then
+      "$rc_candidate" -c 'import select, sqlite3, ssl, socket' >/dev/null 2>&1 || return 1
+    else
+      return 1
+    fi
+  fi
+}
+rc_python_pick() {
+  for rc_candidate in \
+    /opt/homebrew/bin/python3.12 \
+    /opt/homebrew/bin/python3.11 \
+    /opt/homebrew/bin/python3.10 \
+    /opt/homebrew/bin/python3 \
+    /usr/local/bin/python3.12 \
+    /usr/local/bin/python3.11 \
+    /usr/local/bin/python3.10 \
+    /usr/local/bin/python3 \
+    "$(command -v python3 2>/dev/null || true)"
+  do
+    [ -n "$rc_candidate" ] || continue
+    case "$rc_candidate" in
+      /usr/bin/python3|/Applications/Xcode.app/*) continue ;;
+    esac
+    if rc_python_usable "$rc_candidate" "$1" "$2" preferred; then
+      rc_python="$rc_candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+rc_python_pick 3 10 || rc_python_pick 3 8 || {
+  rc_path="$(command -v python3 2>/dev/null || true)"
+  for rc_candidate in "$rc_path" /usr/bin/python3; do
+    [ -n "$rc_candidate" ] || continue
+    case "$rc_candidate" in
+      /Applications/Xcode.app/*) continue ;;
+    esac
+    if rc_python_usable "$rc_candidate" 3 8 fallback; then
+      rc_python="$rc_candidate"
+      break
+    fi
+  done
+}
+true
+''';
+  static String _withPython(String body) => _login(
+    _pythonResolver +
+        r'''
+if [ -z "$rc_python" ]; then exit 127; fi
+''' +
+        body,
+  );
   // On a Mac without Command Line Tools, running the /usr/bin/python3 stub
   // opens an installer dialog on the desktop, so check before running it.
-  static String get pythonCommand => _login(r'''
-if [ "$(uname -s)" = Darwin ] && [ "$(command -v python3)" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then
-  exit 127
-fi
-python3 --version
+  static String get pythonCommand => _withPython(r'''
+printf '%s\n' "$rc_python"
+"$rc_python" --version
 ''');
   static String get uploadCommand =>
-      _login('python3 -c ${_quote(uploadScript)}');
+      _withPython('"\$rc_python" -c ${_quote(uploadScript)}');
   static String get uploadManagedCommand =>
-      _login('python3 -c ${_quote(uploadScript)} managed');
+      _withPython('"\$rc_python" -c ${_quote(uploadScript)} managed');
   static String get uploadAuthCommand =>
-      _login('python3 -c ${_quote(uploadScript)} auth');
+      _withPython('"\$rc_python" -c ${_quote(uploadScript)} auth');
   static const authHelperPath =
       r'$HOME/.local/share/remote-cli/bridge/rc_bridge_auth.py';
   static const _listenerScript = r'''
 rc_dir="$HOME/.local/share/remote-cli/bridge"
 rc_script="$rc_dir/rc_bridge.py"
 if [ -f "$rc_dir/rc_bridge_managed.py" ] &&
-    python3 "$rc_dir/rc_bridge_managed.py" --check-listener --port 4097; then
+    "$rc_python" "$rc_dir/rc_bridge_managed.py" --check-listener --port 4097; then
   rc_script="$rc_dir/rc_bridge_managed.py"
 fi
 ''';
-  static String get checkListenerCommand => _login(
-    _listenerScript + r'python3 "$rc_script" --check-listener --port 4097',
+  static String get checkListenerCommand => _withPython(
+    '$_listenerScript"\$rc_python" "\$rc_script" --check-listener --port 4097',
   );
-  static String get stopListenerCommand => _login(
-    r'''
+  static String get stopListenerCommand => _withPython('''
 set -eu
-''' +
-        _listenerScript +
-        r'''
-python3 "$rc_script" --stop-listener --port 4097
-if [ "$(uname -s)" = Darwin ]; then
-  rc_service="gui/$(id -u)/dev.remotecli.bridge"
-  if launchctl print "$rc_service" >/dev/null 2>&1; then
-    launchctl bootout "$rc_service" >/dev/null 2>&1 || exit 1
+$_listenerScript"\$rc_python" "\$rc_script" --stop-listener --port 4097
+if [ "\$(uname -s)" = Darwin ]; then
+  rc_service="gui/\$(id -u)/dev.remotecli.bridge"
+  if launchctl print "\$rc_service" >/dev/null 2>&1; then
+    launchctl bootout "\$rc_service" >/dev/null 2>&1 || exit 1
   fi
 fi
-''',
-  );
+''');
   // The bridge keeps salted hashes of every device password; registering never
   // restarts it. The password travels over stdin only.
-  static String get registerPasswordCommand =>
-      _login(bridgeHelper + r'python3 "$rc_script" --register-password');
+  static String get registerPasswordCommand => _withPython(
+    '$bridgeHelper"\$rc_python" "\$rc_script" --register-password',
+  );
   static const bridgeHelper = r'''
 rc_dir="$HOME/.local/share/remote-cli/bridge"
 rc_script="$rc_dir/rc_bridge_managed.py"
@@ -131,18 +213,18 @@ if [ ! -f "$rc_script" ]; then rc_script="$rc_dir/rc_bridge.py"; fi
   static String get healthCommand => _login(
     "curl -sS --connect-timeout 2 --max-time 3 --config - -w '\\n%{http_code}' 'http://127.0.0.1:4097/info?auth=false&bootstrap=managed'",
   );
-  static String get guardedUpgradeCommand => _login(
-    'python3 -c ${_quote(guardedUpgradeScript)} ${_quote(stopListenerCommand)} ${_quote(startManagedCommand)} ${_quote(startCommand)}',
+  static String get guardedUpgradeCommand => _withPython(
+    '"\$rc_python" -c ${_quote(guardedUpgradeScript)} ${_quote(stopListenerCommand)} ${_quote(startManagedCommand)} ${_quote(startCommand)}',
   );
 
   static String get startCommand => _launcher(managed: false);
   static String get startManagedCommand => _launcher(managed: true);
-  static String _launcher({required bool managed}) => _login('''
+  static String _launcher({required bool managed}) => _withPython('''
 set -eu
 if [ "\$(uname -s)" = Darwin ]; then
-  python3 -c ${_quote(launchAgentScript)} ${managed ? 'managed' : ''}
+  RC_BRIDGE_PYTHON="\$rc_python" "\$rc_python" -c ${_quote(launchAgentScript)} ${managed ? 'managed' : ''}
 else
-  python3 -c ${_quote(linuxLauncherScript)} ${managed ? 'managed' : ''}
+  RC_BRIDGE_PYTHON="\$rc_python" "\$rc_python" -c ${_quote(linuxLauncherScript)} ${managed ? 'managed' : ''}
 fi
 ''');
 
@@ -154,6 +236,9 @@ import os, pathlib, subprocess, sys
 password = sys.stdin.buffer.readline(4098)
 if not password.endswith(b'\n') or not 1 < len(password) <= 4097:
     sys.exit(1)
+selected_python = os.environ.get('RC_BRIDGE_PYTHON', '')
+if selected_python and os.path.isabs(selected_python):
+    sys.executable = selected_python
 home = pathlib.Path.home()
 filename = 'rc_bridge_managed.py' if sys.argv[1:] == ['managed'] else 'rc_bridge.py'
 script = str(home / '.local/share/remote-cli/bridge' / filename)
@@ -177,6 +262,9 @@ import os, pathlib, plistlib, shutil, socket, subprocess, sys, tempfile
 password = sys.stdin.buffer.readline(4098)
 if not password.endswith(b'\n') or not 1 < len(password) <= 4097:
     sys.exit(1)
+selected_python = os.environ.get('RC_BRIDGE_PYTHON', '')
+if selected_python and os.path.isabs(selected_python):
+    sys.executable = selected_python
 home = pathlib.Path.home()
 filename = 'rc_bridge_managed.py' if sys.argv[1:] == ['managed'] else 'rc_bridge.py'
 script = str(home / '.local/share/remote-cli/bridge' / filename)
@@ -232,10 +320,14 @@ try:
     agents = home / 'Library/LaunchAgents'
     agents.mkdir(parents=True, exist_ok=True)
     target = agents / (label + '.plist')
+    python_dir = os.path.dirname(sys.executable)
+    path_parts = [part for part in os.environ.get('PATH', '').split(':') if part]
+    if python_dir:
+        path_parts = [python_dir] + [part for part in path_parts if part != python_dir]
     plist = {'Label': label, 'ProgramArguments': [sys.executable, '-c', launcher, script, runtime],
              'RunAtLoad': True, 'KeepAlive': {'SuccessfulExit': False},
              'LimitLoadToSessionType': 'Aqua',
-             'EnvironmentVariables': {'HOME': str(home), 'PATH': os.environ.get('PATH', '')},
+             'EnvironmentVariables': {'HOME': str(home), 'PATH': ':'.join(path_parts)},
              'StandardOutPath': '/dev/null', 'StandardErrorPath': '/dev/null'}
     fd, name = tempfile.mkstemp(dir=str(agents))
     try:
@@ -277,6 +369,62 @@ if not started:
     child.stdin.write(password)
     child.stdin.close()
 ''';
+
+  // A healthy bridge still needs restarting if its LaunchAgent plist points at
+  // Xcode's Python or an interpreter that cannot run the bridge.
+  static const launchAgentCheckScript = r'''
+import os, pathlib, plistlib, re, subprocess, sys
+plist = pathlib.Path.home() / 'Library/LaunchAgents/dev.remotecli.bridge.plist'
+try:
+    config = plistlib.loads(plist.read_bytes())
+except (OSError, ValueError, TypeError):
+    sys.exit(0)
+arguments = config.get('ProgramArguments')
+if not isinstance(arguments, list) or not arguments or not isinstance(arguments[0], str):
+    sys.exit(0)
+python = arguments[0]
+if not os.path.isabs(python):
+    sys.exit(1)
+if python == '/usr/bin/python3' or '/Applications/Xcode.app/' in os.path.realpath(python):
+    sys.exit(1)
+if python.startswith('/Applications/Xcode.app/'):
+    sys.exit(1)
+if not (os.path.isfile(python) and os.access(python, os.X_OK)):
+    sys.exit(1)
+try:
+    version = subprocess.run([python, '--version'], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, timeout=5)
+    smoke = subprocess.run([python, '-c', 'import select, sqlite3, ssl, zoneinfo, socket'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+except (OSError, subprocess.SubprocessError):
+    sys.exit(1)
+match = re.search(r'Python ([0-9]+)\.([0-9]+)', version.stdout.decode('utf-8', 'replace'))
+if version.returncode != 0 or match is None:
+    sys.exit(1)
+major, minor = int(match[1]), int(match[2])
+if (major, minor) < (3, 8):
+    sys.exit(1)
+if smoke.returncode != 0:
+    if (major, minor) < (3, 9):
+        try:
+            smoke = subprocess.run([python, '-c', 'import select, sqlite3, ssl, socket'],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            sys.exit(1)
+    if smoke.returncode != 0:
+        sys.exit(1)
+sys.exit(0)
+''';
+  static String get launchAgentCheckCommand => _login(
+    r'''
+if [ "$(uname -s)" != Darwin ]; then exit 0; fi
+''' +
+        _pythonResolver +
+        r'''
+if [ -z "$rc_python" ]; then exit 1; fi
+"$rc_python" -c ''' +
+        _quote(launchAgentCheckScript),
+  );
 
   // Hash both byte streams on the remote host without a new Dart dependency.
   // Only differing content reaches disk, via a private atomic replacement.
@@ -537,6 +685,8 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
         'rc-bridge cần Python 3.8 trở lên. Hãy cài hoặc cập nhật python3 trên server.',
       );
     }
+    final interpreterStale =
+        (await _exec(launchAgentCheckCommand)).exitCode != 0;
     final script = await loadScript();
     final bundledVersion = RegExp(
       r'^VERSION = "(\d+\.\d+\.\d+)"$',
@@ -556,7 +706,7 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
         running = await _waitForListener();
       }
       final existing = running.$1;
-      if (existing != null) {
+      if (existing != null && !interpreterStale) {
         return _upgradeIfNewer(existing, bundledVersion, script);
       }
     }
@@ -604,12 +754,13 @@ except (OSError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError):
       }
     }
     final initial = health;
-    if (managed && !forceRestart && initial.$1 != null) {
+    if (managed && !forceRestart && !interpreterStale && initial.$1 != null) {
       return _upgradeIfNewer(initial.$1!, bundledVersion, script);
     }
     if (initial.$1 != null &&
         compareSemver(initial.$1!.version, '1.3.0') >= 0 &&
         !forceRestart &&
+        !interpreterStale &&
         // Compare the running code, not the file: an interrupted update leaves
         // the new file on disk with the old process still serving.
         initial.$1!.scriptSha256 == upload[1]) {
