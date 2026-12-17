@@ -3204,6 +3204,16 @@ class AntigravityAccountStore:
                     os.symlink(src, dst)
                 except OSError:
                     pass
+        # Workaround for agy CLI bug: `agy login --no-browser` writes to
+        # `antigravity-oauth-token-unified` while `agy login --status` / runtime
+        # reads `antigravity-oauth-token` when OS keyring is disabled.
+        unified = agy_dir / "antigravity-oauth-token-unified"
+        legacy = agy_dir / "antigravity-oauth-token"
+        if unified.is_file() and not legacy.exists() and not legacy.is_symlink():
+            try:
+                os.symlink("antigravity-oauth-token-unified", legacy)
+            except OSError:
+                pass
         return home_dir
 
     def env_for(self, aid, base=None):
@@ -3316,12 +3326,18 @@ class AntigravityAccountStore:
             except (OSError, subprocess.TimeoutExpired):
                 pass
         if aid != "default":
-            token_path = self.account_home(aid) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
-            try:
-                if token_path.exists() and not token_path.is_symlink():
-                    token_path.unlink()
-            except OSError:
-                pass
+            agy_dir = self.account_home(aid) / ".gemini" / "antigravity-cli"
+            for name in (
+                "antigravity-oauth-token",
+                "antigravity-oauth-token-unified",
+                "antigravity-oauth-token-unified-session",
+            ):
+                token_path = agy_dir / name
+                try:
+                    if token_path.exists() or token_path.is_symlink():
+                        token_path.unlink()
+                except OSError:
+                    pass
 
 
 MAX_DEVICE_PASSWORDS = 16

@@ -85,11 +85,22 @@ class AntigravityAuthAndAccountsTest(unittest.TestCase):
             mode = stat.S_IMODE(store.registry_path.stat().st_mode)
             self.assertEqual(mode, 0o600)
 
-            # Overlay symlinks shared data but NEVER symlinks oauth token
+            # Overlay symlinks shared data but NEVER symlinks oauth token from real home
             overlay_agy = Path(added["homeDir"]) / ".gemini" / "antigravity-cli"
             self.assertTrue((overlay_agy / "brain").is_symlink())
             self.assertTrue((overlay_agy / "settings.json").is_symlink())
             self.assertFalse((overlay_agy / "antigravity-oauth-token").exists())
+
+            # When agy writes antigravity-oauth-token-unified, ensure_overlay links legacy name to it
+            (overlay_agy / "antigravity-oauth-token-unified").write_text("UNIFIED_TOK", encoding="utf-8")
+            store.ensure_overlay(aid)
+            self.assertTrue((overlay_agy / "antigravity-oauth-token").is_symlink())
+            self.assertEqual(os.readlink(overlay_agy / "antigravity-oauth-token"), "antigravity-oauth-token-unified")
+
+            # Logout removes both unified and legacy token files
+            store.logout(aid, binary=None)
+            self.assertFalse((overlay_agy / "antigravity-oauth-token-unified").exists())
+            self.assertFalse((overlay_agy / "antigravity-oauth-token").is_symlink())
 
             # Env for secondary account isolates HOME and disables DBUS keyring
             env = store.env_for(aid, {"PATH": "/usr/bin", "GEMINI_API_KEY": "ignored"})
