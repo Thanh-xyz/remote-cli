@@ -481,15 +481,19 @@ class BridgeSessionClient extends OpencodeClient
 
   @override
   Future<ChatOptions> chatOptions({required String directory}) async {
-    if (backend == AgentBackendId.codex && capabilities.models) {
+    if ((backend == AgentBackendId.codex ||
+            backend == AgentBackendId.antigravity) &&
+        capabilities.models) {
       try {
         final response = await bridge.request(
           'GET',
           '/models',
-          query: {'backend': 'codex'},
+          query: {'backend': backend.name},
         );
         if (response is! List) {
-          throw const FormatException('Danh sách model Codex không hợp lệ.');
+          throw FormatException(
+            'Danh sách model ${backend.label} không hợp lệ.',
+          );
         }
         final rows = response.map(bridgeObject).toList();
         ChatModel model(Map<String, dynamic> row) => ChatModel(

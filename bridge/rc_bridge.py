@@ -5621,6 +5621,8 @@ class AntigravityAdapter:
         self.status_modified = {}
         self.status_lock = threading.Lock()
         self.status_refresh_requested = threading.Event()
+        self.models_at, self.models_cache = None, []
+        self.models_lock = threading.Lock()
         self.acp, self.settings = False, False
         self.prompt_capabilities = {}
         self.capabilities = {"sessions": True, "prompt": True, "interrupt": True, "models": False,
@@ -5778,7 +5780,8 @@ class AntigravityAdapter:
             self.acp = re.search(r"\bacp\b", help_text) is not None
             if self.acp:
                 self.capabilities.update(stream=True, resume=True)
-            self.capabilities.update(permissions=self.acp,
+            self.capabilities.update(models=re.search(r"\bmodels\b", help_text) is not None,
+                                     permissions=self.acp,
                                      permissionMode="interactive" if self.acp else "configured-rules")
             if self.acp:
                 client = AgyACP(self, str(self.bridge.state.resolve()))
@@ -6003,8 +6006,138 @@ class AntigravityAdapter:
             for message in self.history(session):
                 self.bridge.store_message(session["id"], message)
 
+    @staticmethod
+    def parse_models_output(output, image_input=False):
+        rows = []
+        seen = set()
+        modalities = ["text", "image"] if image_input else ["text"]
+        for raw in (output or "").splitlines():
+            line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw).strip()
+            if not line or "\t" not in line:
+                continue
+            model_id, display = [part.strip() for part in line.split("\t", 1)]
+            if not model_id or not display or " " in model_id or model_id in seen:
+                continue
+            seen.add(model_id)
+            rows.append({
+                "model": model_id,
+                "displayName": display,
+                "inputModalities": modalities,
+                "isDefault": len(rows) == 0,
+            })
+        return rows
+
+    def models(self, force=False):
+        self.profile()
+        if not self.binary:
+            return []
+        with self.models_lock:
+            if not force and self.models_at is not None and time.monotonic() - self.models_at < 300:
+                return list(self.models_cache)
+        try:
+            result = subprocess.run(
+                [self.binary, "models"],
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            parsed = self.parse_models_output(
+                result.stdout,
+                image_input=self.capabilities.get("imageInput") is True,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            parsed = []
+        with self.models_lock:
+            if parsed:
+                self.models_cache = parsed
+                self.models_at = time.monotonic()
+            return list(self.models_cache)
+
+    @staticmethod
+    def _extract_user_request(content):
+        if not isinstance(content, str):
+            return ""
+        match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL)
+        return (match.group(1) if match else content).strip()
+
+    def transcript_messages(self, session):
+        native = self.conversation(session["id"])
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return []
+        path = (self.bridge.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
+                return []
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        rows = []
+        for idx, raw in enumerate(lines):
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            kind = entry.get("type")
+            source = entry.get("source")
+            created = entry.get("created_at") if isinstance(entry.get("created_at"), str) else now()
+            mid = "agy:%s:%s:%d" % (native[:8], entry.get("step_index", idx), idx)
+            if kind == "USER_INPUT" and source == "USER_EXPLICIT":
+                text = self._extract_user_request(entry.get("content"))
+                if not text:
+                    continue
+                rows.append({
+                    "id": mid,
+                    "role": "user",
+                    "createdAt": created,
+                    "parts": [{"id": mid + ":0", "type": "text", "text": text}],
+                })
+            elif kind == "PLANNER_RESPONSE" and source == "MODEL":
+                parts = []
+                thinking = entry.get("thinking")
+                if isinstance(thinking, str) and thinking.strip():
+                    parts.append({"id": mid + ":r", "type": "reasoning", "text": thinking.strip()})
+                content = entry.get("content")
+                if isinstance(content, str) and content.strip():
+                    parts.append({"id": mid + ":t", "type": "text", "text": content.strip()})
+                for t_idx, call in enumerate(entry.get("tool_calls") or []):
+                    if not isinstance(call, dict):
+                        continue
+                    name = call.get("name") or call.get("tool") or "tool"
+                    parts.append({
+                        "id": mid + ":tool:" + str(t_idx),
+                        "type": "tool",
+                        "name": str(name),
+                        "status": "completed",
+                        "input": call.get("args") if isinstance(call.get("args"), dict) else {},
+                    })
+                if not parts:
+                    continue
+                message = {
+                    "id": mid,
+                    "role": "assistant",
+                    "createdAt": created,
+                    "parts": parts,
+                    "turnComplete": entry.get("status") == "DONE" and bool(isinstance(content, str) and content.strip()),
+                }
+                if isinstance(entry.get("model"), str) and entry["model"]:
+                    message["model"] = entry["model"]
+                rows.append(message)
+        return rows
+
     def messages(self, session, limit, before):
         sid = session["id"]
+        transcript_rows = self.transcript_messages(session)
+        if transcript_rows:
+            if before:
+                index = next((i for i, row in enumerate(transcript_rows) if row["id"] == before), 0)
+                transcript_rows = transcript_rows[:index]
+            return transcript_rows[-limit:]
         if not self.managed(sid) or session.get("liveOnTerminal") or session.get("liveKind") == "headless":
             rows = self.history(session)
             if before:
@@ -13798,6 +13931,8 @@ class Bridge:
                 session.update(status="idle", state="stopped", liveOnTerminal=False)
             if self.agy.cached_statuses().get(native) == "active" and not stopped:
                 session.update(status="active", state="running", liveOnTerminal=True)
+            elif not stopped and self.terminal_queue.find(session) is not None:
+                session["liveOnTerminal"] = True
         external = self.process_live.get(sid)
         if external and (not signal_row or external["liveKind"] == "headless"):
             if session.get("backend") == "claude" and external["liveKind"] != "headless":
@@ -18975,6 +19110,8 @@ class Handler(BaseHTTPRequestHandler):
                     with bridge.lock, bridge.codex.checked():
                         result = [{key: row[key] for key in ("model", "displayName", "inputModalities", "isDefault")}
                                   for row in bridge.codex.models()]
+                elif path == ["models"] and query.get("backend") == ["antigravity"]:
+                    result = bridge.agy.models()
                 else:
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
                 self.respond(200, result)
