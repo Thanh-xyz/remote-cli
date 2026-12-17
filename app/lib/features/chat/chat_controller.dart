@@ -163,7 +163,11 @@ class ChatController extends Notifier<ChatState> {
       lanesControllerProvider(key.serverId)
           .select((state) => state.lanes[key.sessionId]?.model),
       (_, model) {
-        final next = key.sessionId.startsWith('claude:') ? model : null;
+        final next =
+            (key.sessionId.startsWith('claude:') ||
+                key.sessionId.startsWith('antigravity:'))
+            ? model
+            : null;
         if (!ref.mounted || next == state.sessionModel) return;
         state = state.copyWith(
           sessionModel: next,
@@ -207,7 +211,11 @@ class ChatController extends Notifier<ChatState> {
       liveKind: lane?.liveKind,
       sessionState: lane?.sessionState,
       waitingFor: lane?.waitingFor,
-      sessionModel: lane?.backend == AgentBackendId.claude ? lane?.model : null,
+      sessionModel:
+          (lane?.backend == AgentBackendId.claude ||
+              lane?.backend == AgentBackendId.antigravity)
+          ? lane?.model
+          : null,
       authRequired:
           backend != null &&
           backend != AgentBackendId.opencode &&
@@ -449,7 +457,8 @@ class ChatController extends Notifier<ChatState> {
       }
       if (event.type == 'session.updated' &&
           _client is BridgeSessionClient &&
-          key.sessionId.startsWith('claude:')) {
+          (key.sessionId.startsWith('claude:') ||
+              key.sessionId.startsWith('antigravity:'))) {
         final info = jsonObject(event.properties['info']);
         if (info.containsKey('model')) {
           final model = jsonString(info['model']);
@@ -624,7 +633,9 @@ class ChatController extends Notifier<ChatState> {
                   clearLiveKind: session.liveKind == null,
                   waitingFor: session.waitingFor,
                   clearWaitingFor: session.waitingFor == null,
-                  sessionModel: key.sessionId.startsWith('claude:')
+                  sessionModel:
+                      (key.sessionId.startsWith('claude:') ||
+                          key.sessionId.startsWith('antigravity:'))
                       ? session.model
                       : null,
                   clearSessionModel:

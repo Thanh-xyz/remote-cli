@@ -5929,6 +5929,29 @@ class AntigravityAdapter:
             result["loggedIn"] = self.logged_in
         return result
 
+    def last_transcript_model(self, native):
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return None
+        path = (self.bridge.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as stream:
+                stream.seek(max(0, size - 65536))
+                lines = stream.read().splitlines()
+        except OSError:
+            return None
+        for raw in reversed(lines):
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                model = entry.get("model")
+                if isinstance(model, str) and model.strip():
+                    return model.strip()
+        return None
+
     def sessions(self, discover=True):
         with self.bridge.lock:
             self.bridge.check_open()
@@ -5958,6 +5981,9 @@ class AntigravityAdapter:
                      else session_origin(row.get("entrypoint")),
                      "state": row.get("state") if row.get("state") in
                      ("running", "waiting", "finished", "stopped", "idle") else "idle"}
+            last_model = self.last_transcript_model(native_id)
+            if last_model:
+                value["model"] = last_model
             result[sid] = self.bridge.apply_lane_title(value)
         return result
 
@@ -13933,6 +13959,9 @@ class Bridge:
                 session.update(status="active", state="running", liveOnTerminal=True)
             elif not stopped and self.terminal_queue.find(session) is not None:
                 session["liveOnTerminal"] = True
+            last_model = self.agy.last_transcript_model(native)
+            if last_model:
+                session["model"] = last_model
         external = self.process_live.get(sid)
         if external and (not signal_row or external["liveKind"] == "headless"):
             if session.get("backend") == "claude" and external["liveKind"] != "headless":
