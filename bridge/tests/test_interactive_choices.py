@@ -133,6 +133,73 @@ class InteractiveChoicesTest(unittest.TestCase):
         bridge._resolve(pending, "once", answers=[["Approach B"]])
         self.assertEqual(pending["decision"], {"outcome": {"outcome": "selected", "optionId": "opt-b"}})
 
+    def test_extract_agy_json_string_questions_and_detect_terminal_question(self):
+        import json
+        import tempfile
+
+        args = {
+            "questions": json.dumps([
+                {
+                    "is_multi_select": False,
+                    "options": ["(Recommended) Lựa chọn A", "Lựa chọn B"],
+                    "question": "Dạng 1:",
+                },
+                {
+                    "is_multi_select": True,
+                    "options": ["Tùy chọn 1", "Tùy chọn 2", "Tùy chọn 3"],
+                    "question": "Dạng 2:",
+                },
+            ])
+        }
+        questions = rc_bridge.extract_bridge_questions("ask_question", args)
+        self.assertEqual(len(questions), 2)
+        self.assertFalse(questions[0]["multiple"])
+        self.assertTrue(questions[1]["multiple"])
+        self.assertEqual([o["label"] for o in questions[0]["options"]], ["(Recommended) Lựa chọn A", "Lựa chọn B"])
+
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / ".gemini" / "antigravity-cli" / "brain" / "sess-uuid" / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            transcript = logs_dir / "transcript.jsonl"
+            transcript.write_text(
+                json.dumps({
+                    "step_index": 7,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [{"name": "ask_question", "args": args}],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            detected = rc_bridge.detect_pending_terminal_question("antigravity", "sess-uuid", td)
+            self.assertIsNotNone(detected)
+            req_id, detected_qs = detected
+            self.assertEqual(req_id, "tq:antigravity:sess-uuid:7")
+            self.assertEqual(len(detected_qs), 2)
+
+            # Once GENERIC answer arrives, question is no longer pending
+            with transcript.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"step_index": 8, "type": "GENERIC", "status": "DONE", "content": "A1: Lựa chọn B"}) + "\n")
+            self.assertIsNone(rc_bridge.detect_pending_terminal_question("antigravity", "sess-uuid", td))
+
+    def test_build_terminal_card_steps(self):
+        questions = [
+            {
+                "question": "Q1",
+                "options": [{"label": "A"}, {"label": "B"}, {"label": "C"}],
+                "multiple": False,
+            },
+            {
+                "question": "Q2",
+                "options": [{"label": "X"}, {"label": "Y"}, {"label": "Z"}],
+                "multiple": True,
+            },
+        ]
+        steps = rc_bridge.build_terminal_card_steps(questions, "once", answers=[["B"], ["X", "Z"]])
+        self.assertEqual(steps, ["down", "enter", "space", "down", "down", "space", "enter"])
+        self.assertEqual(rc_bridge.build_terminal_card_steps(questions, "reject"), ["esc"])
+        custom = rc_bridge.build_terminal_card_steps(questions[:1], "once", answers=[["Custom answer"]])
+        self.assertEqual(custom, ["down", "down", "down", "enter", {"text": "Custom answer"}, "enter"])
+
 
 if __name__ == "__main__":
     unittest.main()

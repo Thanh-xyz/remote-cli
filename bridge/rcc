@@ -650,6 +650,33 @@ class Wrapper:
         self.write_child(b"\x1b")
         return {"ok": True}
 
+    def answer_card(self, steps):
+        if not isinstance(steps, list) or not steps or len(steps) > 128:
+            return {"ok": False, "error": "bad_steps"}
+        key_map = {
+            "down": b"\x1b[B",
+            "up": b"\x1b[A",
+            "right": b"\x1b[C",
+            "left": b"\x1b[D",
+            "space": b" ",
+            "enter": b"\r",
+            "esc": b"\x1b",
+            "tab": b"\t",
+        }
+        for step in steps:
+            if not self.alive:
+                return {"ok": False, "error": "closed"}
+            if isinstance(step, str) and step in key_map:
+                self.write_child(key_map[step])
+            elif isinstance(step, dict) and isinstance(step.get("text"), str):
+                text = sanitize(step["text"])
+                if text:
+                    self.write_child(PASTE_START + text.encode() + PASTE_END)
+            else:
+                return {"ok": False, "error": "bad_step"}
+            self.settle(0.06)
+        return {"ok": True}
+
     def handle(self, request):
         if request.get("v") != PROTOCOL:
             return {"ok": False, "error": "unsupported_protocol"}
@@ -664,6 +691,8 @@ class Wrapper:
             return self.send(request["text"])
         if operation == "interrupt" and self.backend in ("claude", "agy"):
             return self.interrupt()
+        if operation == "answer_card" and self.backend in ("claude", "agy"):
+            return self.answer_card(request.get("steps"))
         return {"ok": False, "error": "bad_request"}
 
     def serve(self):
