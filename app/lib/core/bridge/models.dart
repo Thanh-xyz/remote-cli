@@ -524,6 +524,13 @@ class BridgePermission {
       sessionId = _permissionString(json, 'sessionId'),
       tool = _permissionString(json, 'tool'),
       input = json['input'] == null ? {} : bridgeObject(json['input']),
+      questions = switch (json['questions']) {
+        final List items => [
+          for (final item in items)
+            if (item is Map) Map<String, dynamic>.from(item),
+        ],
+        _ => const [],
+      },
       automationReason = json['automationReason'] as String?,
       toolUseId = switch (json['toolUseId'] ?? json['tool_use_id']) {
         final String value => value,
@@ -541,9 +548,12 @@ class BridgePermission {
   final String sessionId;
   final String tool;
   final Map<String, dynamic> input;
+  final List<Map<String, dynamic>> questions;
   final String? toolUseId;
   final String? automationReason;
   final DateTime createdAt;
+
+  bool get isQuestion => questions.isNotEmpty;
 }
 
 class BridgePromptReceipt {
