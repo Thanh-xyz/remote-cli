@@ -410,35 +410,18 @@ def peer_uid(connection):
 
 
 def agy_state(started_at, last_output_at, explicit_session=None):
-    """Infer idle/busy and active conversation UUID for an rcc-wrapped agy terminal."""
-    brain = os.path.expanduser("~/.gemini/antigravity-cli/brain")
-    session = explicit_session
+    """Infer idle/busy for an rcc-wrapped agy terminal using only its own PTY/session."""
     transcript_mtime = None
-    if session:
-        path = os.path.join(brain, session, ".system_generated", "logs", "transcript.jsonl")
+    if explicit_session:
+        brain = os.path.expanduser("~/.gemini/antigravity-cli/brain")
+        path = os.path.join(brain, explicit_session, ".system_generated", "logs", "transcript.jsonl")
         try:
             transcript_mtime = os.stat(path).st_mtime
         except OSError:
             transcript_mtime = None
-    else:
-        best_id, best_mtime = None, None
-        try:
-            for name in os.listdir(brain):
-                if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", name):
-                    continue
-                path = os.path.join(brain, name, ".system_generated", "logs", "transcript.jsonl")
-                try:
-                    mtime = os.stat(path).st_mtime
-                except OSError:
-                    continue
-                if mtime >= started_at - 1.0 and (best_mtime is None or mtime > best_mtime):
-                    best_id, best_mtime = name, mtime
-        except OSError:
-            pass
-        session, transcript_mtime = best_id, best_mtime
     recent_output = time.monotonic() - last_output_at < 2.0
     recent_transcript = transcript_mtime is not None and (time.time() - transcript_mtime) < 2.0
-    return ("busy" if (recent_output or recent_transcript) else "idle"), session
+    return ("busy" if (recent_output or recent_transcript) else "idle"), explicit_session
 
 
 class Wrapper:
