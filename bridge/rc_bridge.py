@@ -18514,11 +18514,40 @@ class AntigravityACPProcess(ClaudeProcess):
                     values = []
                     for row in config.get("options", []):
                         values.extend(row.get("options", [row]))
-                    selected = next((row.get("value") for row in values if row.get("value") == model or row.get("name") == model), None)
+                    base_model = re.sub(r"-(?:xhigh|high|medium|low)$", "", model)
+                    selected = next(
+                        (row.get("value") for row in values
+                         if row.get("value") in (model, base_model) or row.get("name") == model),
+                        None,
+                    )
                     if selected is None:
                         raise ApiError(400, "agy_model_unavailable", "Model không có trong danh sách Antigravity ACP.")
                     self.client.call("session/set_config_option", {"sessionId": self.native,
                                                                   "configId": config["id"], "value": selected})
+                    effort_match = re.search(r"-(xhigh|high|medium|low)$", model)
+                    if effort_match and selected == base_model:
+                        effort = effort_match.group(1)
+                        effort_cfg = next(
+                            (row for row in setup.get("configOptions", []) if isinstance(row, dict) and
+                             (row.get("category") in ("thought_level", "reasoning_effort") or
+                              row.get("id") in ("effort", "reasoning", "thinking", "thought_level"))),
+                            None,
+                        )
+                        if effort_cfg:
+                            effort_vals = []
+                            for row in effort_cfg.get("options", []):
+                                effort_vals.extend(row.get("options", [row]))
+                            effort_sel = next(
+                                (row.get("value") for row in effort_vals
+                                 if isinstance(row.get("value"), str) and row.get("value").lower() == effort),
+                                None,
+                            )
+                            if effort_sel is not None:
+                                self.client.call("session/set_config_option", {
+                                    "sessionId": self.native,
+                                    "configId": effort_cfg["id"],
+                                    "value": effort_sel,
+                                })
                 else:
                     self.client.call("session/set_model", {"sessionId": self.native, "modelId": model})
         except (ApiError, ValueError, TypeError, AttributeError, KeyError):
