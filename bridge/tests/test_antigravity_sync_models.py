@@ -110,6 +110,74 @@ class AntigravitySyncAndModelsTest(unittest.TestCase):
         finally:
             self.bridge.terminal_queue.find = original_find
 
+    def test_transcript_messages_reuses_stored_user_id_to_prevent_duplicates(self):
+        conv_id = str(uuid.uuid4())
+        sid = "agy:" + conv_id
+        logs = self.home / ".gemini/antigravity-cli/brain" / conv_id / ".system_generated/logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_text(
+            "\n".join([
+                json.dumps({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-12-17T02:00:00Z",
+                    "content": "<USER_REQUEST>\nfrom ios\n</USER_REQUEST>",
+                }),
+                json.dumps({
+                    "step_index": 1,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-12-17T02:01:00Z",
+                    "content": "<USER_REQUEST>\nfrom pc\n</USER_REQUEST>",
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        self.bridge.store_message(sid, {
+            "id": "msg_ios_12345",
+            "role": "user",
+            "createdAt": "2026-12-17T02:00:00Z",
+            "parts": [{"id": "msg_ios_12345:0", "type": "text", "text": "from ios"}],
+        })
+        session = {"id": sid, "backend": "antigravity", "directory": str(self.work), "liveOnTerminal": False}
+        rows = self.bridge.agy.messages(session, limit=50, before=None)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["id"], "msg_ios_12345")
+        self.assertTrue(rows[1]["id"].startswith("agy:"))
+
+    def test_rcc_agy_state_idle_despite_recent_pty_output(self):
+        import os
+        import time
+        from importlib.machinery import SourceFileLoader
+        rcc_loader = SourceFileLoader("rcc_mod", str(ROOT / "bridge/rcc"))
+        rcc_mod = rcc_loader.load_module()
+        # No explicit session: always idle even if PTY just echoed (TUI redraw / paste).
+        state, sess = rcc_mod.agy_state(time.time() - 5, time.monotonic(), explicit_session=None)
+        self.assertEqual((state, sess), ("idle", None))
+        # Explicit session with USER_INPUT last -> busy; PLANNER_RESPONSE DONE -> idle.
+        conv_id = str(uuid.uuid4())
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+        try:
+            logs = self.home / ".gemini/antigravity-cli/brain" / conv_id / ".system_generated/logs"
+            logs.mkdir(parents=True)
+            tpath = logs / "transcript.jsonl"
+            tpath.write_text(json.dumps({"type": "USER_INPUT", "content": "hi"}) + "\n", encoding="utf-8")
+            self.assertEqual(rcc_mod.agy_state(0, time.monotonic(), explicit_session=conv_id), ("busy", conv_id))
+            tpath.write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "ok"}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(rcc_mod.agy_state(0, time.monotonic(), explicit_session=conv_id), ("idle", conv_id))
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
 
 if __name__ == "__main__":
     unittest.main()

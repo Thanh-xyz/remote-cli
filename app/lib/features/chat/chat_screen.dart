@@ -1094,6 +1094,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ? selectedClient
         : null;
     final queueState = ref.watch(terminalQueueControllerProvider(_queueKey));
+    ref.listen(
+      chatControllerProvider(_key).select((value) => value.liveOnTerminal),
+      (before, next) {
+        if (before != next && capabilities.terminalQueue) {
+          unawaited(
+            ref
+                .read(terminalQueueControllerProvider(_queueKey).notifier)
+                .refresh(silent: true),
+          );
+        }
+      },
+    );
     final backend = widget.lane.backend;
     final canAttach =
         capabilities.bgAttach &&
@@ -1381,7 +1393,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   child: Text(
                     state.externalReadOnly
                         ? 'Phiên Codex đang mở ở terminal — chỉ xem. Hãy đóng phiên terminal để tiếp tục.'
-                        : widget.lane.backend != AgentBackendId.claude
+                        : !capabilities.terminalQueue
                         ? 'Phiên đang mở ở terminal.'
                         : queueMode
                         ? 'Phiên mở qua rcc — tin nhắn vào hàng đợi terminal, gửi khi rảnh hoặc chọn gửi ngay.'

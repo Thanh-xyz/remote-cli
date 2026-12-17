@@ -6087,6 +6087,36 @@ class AntigravityAdapter:
         match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL)
         return (match.group(1) if match else content).strip()
 
+    def _stored_user_ids(self, sid):
+        """Return [(normalized_text, message_id)] of user prompts stored by the bridge."""
+        try:
+            with self.bridge.lock:
+                self.bridge.check_open()
+                rows = self.bridge.db.execute(
+                    "SELECT id, value FROM messages WHERE session=? ORDER BY rowid",
+                    (sid,),
+                ).fetchall()
+        except Exception:
+            return []
+        result = []
+        for mid, raw in rows:
+            try:
+                msg = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(msg, dict) or msg.get("role") != "user":
+                continue
+            parts = msg.get("parts") or []
+            text = " ".join(
+                str(p.get("text", "")).strip()
+                for p in parts
+                if isinstance(p, dict) and p.get("type") == "text"
+            ).strip()
+            norm = " ".join(text.split())
+            if norm and isinstance(mid, str) and mid:
+                result.append((norm, mid))
+        return result
+
     def transcript_messages(self, session):
         native = self.conversation(session["id"])
         if not native or not re.fullmatch(UUID_PATTERN, native):
@@ -6099,6 +6129,8 @@ class AntigravityAdapter:
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             return []
+        stored_users = self._stored_user_ids(session["id"])
+        used_stored = set()
         rows = []
         for idx, raw in enumerate(lines):
             if not raw.strip():
@@ -6117,6 +6149,12 @@ class AntigravityAdapter:
                 text = self._extract_user_request(entry.get("content"))
                 if not text:
                     continue
+                norm = " ".join(text.split())
+                for s_idx, (s_norm, s_id) in enumerate(stored_users):
+                    if s_idx not in used_stored and s_norm == norm:
+                        mid = s_id
+                        used_stored.add(s_idx)
+                        break
                 rows.append({
                     "id": mid,
                     "role": "user",
@@ -7939,9 +7977,16 @@ class TerminalQueue:
         for raw in reversed(lines):
             try:
                 row = json.loads(raw)
+                kind = row.get("type")
+                if kind == "PLANNER_RESPONSE":
+                    if (isinstance(row.get("content"), str) and row["content"].strip()) or row.get("tool_calls"):
+                        return True
+                    continue
+                if kind == "USER_INPUT":
+                    return False
                 if (row.get("isSidechain") or row.get("isMeta") or
                         row.get("isVisibleInTranscriptOnly") is True or
-                        row.get("type") not in ("user", "assistant")):
+                        kind not in ("user", "assistant")):
                     continue
                 content = row["message"]["content"]
                 if row["type"] == "assistant":

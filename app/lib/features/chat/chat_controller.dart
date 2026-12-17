@@ -639,7 +639,8 @@ class ChatController extends Notifier<ChatState> {
                       ? session.model
                       : null,
                   clearSessionModel:
-                      !key.sessionId.startsWith('claude:') ||
+                      (!key.sessionId.startsWith('claude:') &&
+                          !key.sessionId.startsWith('antigravity:')) ||
                       session.model == null,
                 );
                 ref

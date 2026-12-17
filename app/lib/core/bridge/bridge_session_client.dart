@@ -579,7 +579,9 @@ class BridgeSessionClient extends OpencodeClient
     try {
       var session = _sessions[local(sessionId)];
       if (backend == AgentBackendId.codex ||
-          backend == AgentBackendId.claude && session?.liveOnTerminal == true) {
+          (backend == AgentBackendId.claude ||
+                  backend == AgentBackendId.antigravity) &&
+              session?.liveOnTerminal == true) {
         session = await refreshSession(sessionId);
       }
       void checkTerminalBusy(BridgeSession? session) {

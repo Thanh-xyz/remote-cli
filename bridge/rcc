@@ -409,19 +409,42 @@ def peer_uid(connection):
     return struct.unpack_from("=II", data)[1]
 
 
-def agy_state(started_at, last_output_at, explicit_session=None):
-    """Infer idle/busy for an rcc-wrapped agy terminal using only its own PTY/session."""
-    transcript_mtime = None
-    if explicit_session:
-        brain = os.path.expanduser("~/.gemini/antigravity-cli/brain")
-        path = os.path.join(brain, explicit_session, ".system_generated", "logs", "transcript.jsonl")
+def _agy_transcript_busy(session_id):
+    """True when an explicit agy conversation's transcript ends in an active turn."""
+    brain = os.path.expanduser("~/.gemini/antigravity-cli/brain")
+    path = os.path.join(brain, session_id, ".system_generated", "logs", "transcript.jsonl")
+    try:
+        size = os.path.getsize(path)
+        if size <= 0:
+            return False
+        with open(path, "rb") as stream:
+            stream.seek(max(0, size - 16384))
+            lines = stream.read().splitlines()
+    except OSError:
+        return False
+    for raw in reversed(lines):
+        if not raw.strip():
+            continue
         try:
-            transcript_mtime = os.stat(path).st_mtime
-        except OSError:
-            transcript_mtime = None
-    recent_output = time.monotonic() - last_output_at < 2.0
-    recent_transcript = transcript_mtime is not None and (time.time() - transcript_mtime) < 2.0
-    return ("busy" if (recent_output or recent_transcript) else "idle"), explicit_session
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("type")
+        if kind == "USER_INPUT":
+            return True
+        if kind == "PLANNER_RESPONSE":
+            return entry.get("status") != "DONE"
+        return False
+    return False
+
+
+def agy_state(started_at, last_output_at, explicit_session=None):
+    """Infer idle/busy for an rcc-wrapped agy terminal without false positives from TUI redraws."""
+    if explicit_session:
+        return ("busy" if _agy_transcript_busy(explicit_session) else "idle"), explicit_session
+    return "idle", None
 
 
 class Wrapper:
