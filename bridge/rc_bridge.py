@@ -17773,6 +17773,153 @@ class Bridge:
         with self.lock:
             return [self.explain_permission(value["request"]) for value in self.pending.values()]
 
+    @staticmethod
+    def _parse_markdown_meta(path, fallback_name):
+        """Extract (name, description) from YAML frontmatter or first text line (<=4 KB)."""
+        name = fallback_name
+        description = ""
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(4096).decode("utf-8", errors="replace")
+        except OSError:
+            return name, description
+        lines = raw.splitlines()
+        body_start = 0
+        if lines and lines[0].strip() == "---":
+            for idx in range(1, min(len(lines), 40)):
+                line = lines[idx].strip()
+                if line == "---":
+                    body_start = idx + 1
+                    break
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    k = k.strip().lower()
+                    v = v.strip().strip('"').strip("'")
+                    if k == "name" and v and re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", v):
+                        name = v
+                    elif k == "description" and v:
+                        description = v
+        if not description:
+            for line in lines[body_start:body_start + 12]:
+                cleaned = line.strip().lstrip("#").strip()
+                if cleaned:
+                    description = cleaned
+                    break
+        return name, description[:140]
+
+    def list_commands(self, backend=None, directory=None):
+        """Return built-in slash commands plus discovered project/global skills."""
+        common = [
+            ("/compact", "Nén context"),
+            ("/clear", "Phiên mới trống"),
+        ]
+        per_backend = {
+            "antigravity": [
+                ("/plan", "Lập kế hoạch chi tiết trước khi làm"),
+                ("/goal", "Chạy tự động tới khi hoàn thành mục tiêu"),
+                ("/boost", "Suy luận sâu & kiểm chứng kỹ"),
+                ("/grill-me", "Phỏng vấn chốt thiết kế"),
+                ("/learn", "Lưu bài học vào bộ nhớ/quy ước"),
+                ("/teamwork", "Phối hợp nhiều agent tự động"),
+                ("/browser", "Duyệt web và thao tác trình duyệt"),
+                ("/schedule", "Đặt lịch hoặc hẹn giờ chạy lại"),
+                ("/model", "Đổi model cho phiên hiện tại"),
+            ],
+            "claude": [
+                ("/model", "Đổi model cho phiên hiện tại"),
+                ("/cost", "Xem chi phí & token phiên"),
+                ("/context", "Xem mức dùng context"),
+                ("/review", "Review code hiện tại"),
+                ("/init", "Khởi tạo CLAUDE.md cho dự án"),
+                ("/memory", "Mở/sửa bộ nhớ dự án"),
+                ("/status", "Xem trạng thái phiên"),
+            ],
+            "opencode": [
+                ("/init", "Khởi tạo cấu hình dự án"),
+                ("/undo", "Hoàn tác thay đổi gần nhất"),
+                ("/redo", "Làm lại thay đổi vừa hoàn tác"),
+                ("/models", "Xem/đổi model"),
+                ("/help", "Xem danh sách lệnh"),
+            ],
+            "codex": [
+                ("/model", "Đổi model cho phiên hiện tại"),
+                ("/diff", "Xem git diff hiện tại"),
+                ("/review", "Review thay đổi"),
+                ("/status", "Xem trạng thái phiên"),
+                ("/init", "Khởi tạo AGENTS.md"),
+            ],
+        }
+        items = {}
+        order = []
+
+        def add_item(cmd, desc, kind, source):
+            if not cmd.startswith("/"):
+                cmd = "/" + cmd
+            key = cmd.lower()
+            if key in items:
+                return
+            items[key] = {
+                "command": cmd,
+                "description": desc,
+                "kind": kind,
+                "source": source,
+            }
+            order.append(key)
+
+        for cmd, desc in common + per_backend.get(backend or "", []):
+            add_item(cmd, desc, "builtin", "builtin")
+
+        skip_internal = {"swarm_monitor", "swarm_pane"}
+        scan_roots = []
+        if isinstance(directory, str) and directory.strip():
+            proj = Path(directory)
+            if proj.is_dir():
+                scan_roots.extend([
+                    (proj / ".agents" / "skills", "skill_dir", "project"),
+                    (proj / ".claude" / "skills", "skill_dir", "project"),
+                    (proj / ".claude" / "commands", "cmd_dir", "project"),
+                    (proj / ".opencode" / "skills", "skill_dir", "project"),
+                    (proj / ".opencode" / "commands", "cmd_dir", "project"),
+                    (proj / ".codex" / "skills", "skill_dir", "project"),
+                ])
+        home = self.home
+        scan_roots.extend([
+            (home / ".gemini" / "config" / "skills", "skill_dir", "global"),
+            (home / ".claude" / "skills", "skill_dir", "global"),
+            (home / ".claude" / "commands", "cmd_dir", "global"),
+            (home / ".codex" / "skills", "skill_dir", "global"),
+            (home / ".config" / "opencode" / "skills", "skill_dir", "global"),
+            (home / ".config" / "opencode" / "commands", "cmd_dir", "global"),
+        ])
+        if backend in (None, "", "antigravity"):
+            scan_roots.append((home / ".gemini" / "antigravity-cli" / "builtin" / "skills", "skill_dir", "builtin"))
+
+        for root, mode, source in scan_roots:
+            if len(order) >= 100 or not root.is_dir():
+                continue
+            try:
+                entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for entry in entries:
+                if len(order) >= 100:
+                    break
+                if mode == "skill_dir" and entry.is_dir():
+                    skill_file = entry / "SKILL.md"
+                    if not skill_file.is_file():
+                        continue
+                    name, desc = self._parse_markdown_meta(skill_file, entry.name)
+                    if name in skip_internal:
+                        continue
+                    add_item("/" + name, desc or "Skill " + name, "skill", source)
+                elif mode == "cmd_dir" and entry.is_file() and entry.suffix.lower() == ".md":
+                    name, desc = self._parse_markdown_meta(entry, entry.stem)
+                    if name in skip_internal:
+                        continue
+                    add_item("/" + name, desc or "Lệnh " + name, "command", source)
+
+        return [items[k] for k in order]
+
     def reply(self, request_id, body):
         decision = body.get("decision")
         if decision not in ("once", "always", "reject") or ("message" in body and not isinstance(body["message"], str)):
@@ -19005,7 +19152,7 @@ class Handler(BaseHTTPRequestHandler):
             parts = [unquote(part) for part in urlsplit(self.path).path.strip("/").split("/")]
         except (ValueError, AttributeError):
             return "/:id"
-        routes = ("/events", "/info", "/codex/recovery", "/upgrade/prepare", "/accounts", "/permissions", "/models", "/sessions",
+        routes = ("/events", "/info", "/codex/recovery", "/upgrade/prepare", "/accounts", "/permissions", "/models", "/commands", "/sessions",
                   "/session-links", "/session-links/check", "/session-links/protect", "/session-links/tree", "/projects/resolve",
                   "/sessions/disk", "/sessions/disk/delete", "/sessions/:id", "/accounts/:id",
                   "/accounts/:id/restore", "/accounts/:id/logout", "/permissions/:id/reply",
@@ -19237,6 +19384,11 @@ class Handler(BaseHTTPRequestHandler):
                                   for row in bridge.codex.models()]
                 elif path == ["models"] and query.get("backend") == ["antigravity"]:
                     result = bridge.agy.models()
+                elif path == ["commands"]:
+                    result = bridge.list_commands(
+                        backend=query.get("backend", [None])[0],
+                        directory=query.get("directory", [None])[0],
+                    )
                 else:
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
                 self.respond(200, result)

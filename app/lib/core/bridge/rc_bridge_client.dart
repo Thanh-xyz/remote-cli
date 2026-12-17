@@ -803,6 +803,26 @@ class RcBridgeClient {
     );
   }
 
+  Future<List<Map<String, dynamic>>> commands({
+    required String backend,
+    String? directory,
+  }) async {
+    final params = <String>[
+      'backend=${Uri.encodeQueryComponent(backend)}',
+      if (directory != null && directory.isNotEmpty)
+        'directory=${Uri.encodeQueryComponent(directory)}',
+    ];
+    try {
+      return bridgeList(
+        await request('GET', '/commands?${params.join('&')}'),
+        bridgeObject,
+      );
+    } on RcBridgeException catch (error) {
+      if (error.status == 404) return const [];
+      rethrow;
+    }
+  }
+
   Future<List<BridgePermission>> permissions() async => bridgePermissions(
     await request('GET', '/permissions'),
     onInvalid: () =>

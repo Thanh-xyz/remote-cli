@@ -107,6 +107,38 @@ class _AutoApprovalProgress extends ConsumerWidget {
   }
 }
 
+typedef _SlashCommandsKey = ({
+  String serverId,
+  String backend,
+  String directory,
+});
+
+final _slashCommandsProvider =
+    FutureProvider.family<List<SlashCommandItem>, _SlashCommandsKey>((
+      ref,
+      key,
+    ) async {
+      final defaults = defaultSlashCommandsFor(key.backend);
+      final shared = ref.watch(laneClientProvider(key.serverId));
+      final bridge = shared is MultiAgentClient ? shared.bridge : null;
+      if (bridge == null) return defaults;
+      try {
+        final rows = await bridge.commands(
+          backend: key.backend,
+          directory: key.directory,
+        );
+        if (rows.isEmpty) return defaults;
+        final parsed = [
+          for (final row in rows)
+            if ((row['command'] as String? ?? '').startsWith('/'))
+              SlashCommandItem.fromJson(row),
+        ];
+        return parsed.isEmpty ? defaults : parsed;
+      } catch (_) {
+        return defaults;
+      }
+    });
+
 class ChatScreen extends ConsumerStatefulWidget {
   const ChatScreen({
     super.key,
@@ -2004,45 +2036,169 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             if (preferences.attachments.isEmpty &&
                                 _text.text.trimLeft().startsWith('/') &&
                                 !_text.text.contains('\n'))
-                              Padding(
-                                key: const ValueKey('chat-command-hints'),
-                                padding: const EdgeInsets.only(bottom: 6),
-                                child: SizedBox(
-                                  width: double.infinity,
-                                  child: Wrap(
-                                    spacing: 8,
-                                    runSpacing: 4,
-                                    children: [
-                                      for (final hint in chatCommandHints)
-                                        ActionChip(
-                                          key: ValueKey(
-                                            'chat-command-${hint.command}',
+                              Builder(
+                                builder: (context) {
+                                  final allCommands = ref
+                                      .watch(
+                                        _slashCommandsProvider((
+                                          serverId: widget.serverId,
+                                          backend: widget.lane.backend.name,
+                                          directory: widget.lane.directory,
+                                        )),
+                                      )
+                                      .maybeWhen(
+                                        data: (items) => items,
+                                        orElse: () => defaultSlashCommandsFor(
+                                          widget.lane.backend.name,
+                                        ),
+                                      );
+                                  final matches = filterSlashCommands(
+                                    allCommands,
+                                    _text.text,
+                                  );
+                                  if (matches.isEmpty) {
+                                    return const SizedBox.shrink();
+                                  }
+                                  return Padding(
+                                    key: const ValueKey('chat-command-hints'),
+                                    padding: const EdgeInsets.only(bottom: 6),
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        maxHeight: 200,
+                                      ),
+                                      child: Container(
+                                        width: double.infinity,
+                                        decoration: BoxDecoration(
+                                          color: IosColors.resolve(
+                                            IosColors.cell,
+                                            context,
                                           ),
-                                          label: Text(
-                                            '${hint.command} · ${hint.description}',
-                                            style: const TextStyle(
-                                              fontSize: 12,
+                                          borderRadius: BorderRadius.circular(
+                                            12,
+                                          ),
+                                          border: Border.all(
+                                            color: IosColors.resolve(
+                                              IosColors.separator,
+                                              context,
+                                            ),
+                                            width: 0.5,
+                                          ),
+                                        ),
+                                        child: ListView.separated(
+                                          shrinkWrap: true,
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 4,
+                                          ),
+                                          itemCount: matches.length,
+                                          separatorBuilder: (_, _) => Divider(
+                                            height: 0.5,
+                                            color: IosColors.resolve(
+                                              IosColors.separator,
+                                              context,
                                             ),
                                           ),
-                                          onPressed: () {
-                                            _text.text = hint.command;
-                                            _text.selection =
-                                                TextSelection.collapsed(
-                                                  offset: hint.command.length,
-                                                );
-                                            ref
-                                                .read(
-                                                  chatPreferencesProvider(_key)
-                                                      .notifier,
-                                                )
-                                                .draft(hint.command);
-                                            _inputFocus.requestFocus();
-                                            setState(() {});
+                                          itemBuilder: (context, index) {
+                                            final item = matches[index];
+                                            final insertText =
+                                                item.command == '/clear'
+                                                ? item.command
+                                                : '${item.command} ';
+                                            return InkWell(
+                                              key: ValueKey(
+                                                'chat-command-${item.command}',
+                                              ),
+                                              onTap: () {
+                                                _text.text = insertText;
+                                                _text.selection =
+                                                    TextSelection.collapsed(
+                                                      offset: insertText.length,
+                                                    );
+                                                ref
+                                                    .read(
+                                                      chatPreferencesProvider(
+                                                        _key,
+                                                      ).notifier,
+                                                    )
+                                                    .draft(insertText);
+                                                _inputFocus.requestFocus();
+                                                setState(() {});
+                                              },
+                                              child: Padding(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 12,
+                                                      vertical: 8,
+                                                    ),
+                                                child: Row(
+                                                  children: [
+                                                    Text(
+                                                      item.command,
+                                                      style: const TextStyle(
+                                                        fontSize: 13,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                      ),
+                                                    ),
+                                                    if (item.isSkill) ...[
+                                                      const SizedBox(width: 6),
+                                                      Container(
+                                                        padding:
+                                                            const EdgeInsets.symmetric(
+                                                              horizontal: 5,
+                                                              vertical: 1,
+                                                            ),
+                                                        decoration: BoxDecoration(
+                                                          color: IosColors.resolve(
+                                                            IosColors
+                                                                .groupedBackground,
+                                                            context,
+                                                          ),
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                4,
+                                                              ),
+                                                        ),
+                                                        child: const Text(
+                                                          'skill',
+                                                          style: TextStyle(
+                                                            fontSize: 10,
+                                                            fontWeight:
+                                                                FontWeight.w500,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                    if (item
+                                                        .description
+                                                        .isNotEmpty) ...[
+                                                      const SizedBox(width: 8),
+                                                      Expanded(
+                                                        child: Text(
+                                                          item.description,
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                          style: TextStyle(
+                                                            fontSize: 12,
+                                                            color: IosColors.resolve(
+                                                              IosColors
+                                                                  .secondaryLabel,
+                                                              context,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ],
+                                                ),
+                                              ),
+                                            );
                                           },
                                         ),
-                                    ],
-                                  ),
-                                ),
+                                      ),
+                                    ),
+                                  );
+                                },
                               ),
                             Row(
                               crossAxisAlignment: CrossAxisAlignment.end,
