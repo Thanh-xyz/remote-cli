@@ -359,6 +359,43 @@ class RcBridgeClient {
     await request('POST', '${_accountPath(id)}/logout');
   }
 
+  Future<List<AntigravityAccount>> antigravityAccounts({
+    bool refresh = false,
+  }) async {
+    final decoded = await request(
+      'GET',
+      '/antigravity/accounts',
+      query: {if (refresh) 'refresh': '1'},
+    );
+    return bridgeList(decoded, AntigravityAccount.fromJson);
+  }
+
+  Future<AntigravityAccount> addAntigravityAccount(String label) async =>
+      AntigravityAccount.fromJson(
+        bridgeObject(
+          await request(
+            'POST',
+            '/antigravity/accounts',
+            body: {'label': label},
+          ),
+        ),
+      );
+
+  String _antigravityAccountPath(String id) =>
+      '/antigravity/accounts/${Uri.encodeComponent(id)}';
+
+  Future<void> activateAntigravityAccount(String id) async {
+    await request('POST', '${_antigravityAccountPath(id)}/activate');
+  }
+
+  Future<void> logoutAntigravityAccount(String id) async {
+    await request('POST', '${_antigravityAccountPath(id)}/logout');
+  }
+
+  Future<void> deleteAntigravityAccount(String id) async {
+    await request('DELETE', _antigravityAccountPath(id));
+  }
+
   Future<List<BridgeSession>> sessions({
     String? backend,
     int? limit,

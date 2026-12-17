@@ -2776,7 +2776,7 @@ class BackendCredentials:
         if backend == "claude":
             return [binary, "auth", "login"] if login else [binary, "auth", "status", "--json"]
         if backend == "antigravity":
-            return [binary]
+            return [binary, "login", "--no-browser"] if login else [binary, "login", "--status"]
         if backend == "codex":
             return [binary, "login", "--device-auth" if login else "status"]
         raise ValueError("Backend không được hỗ trợ.")
@@ -2799,7 +2799,7 @@ class BackendCredentials:
                     **{key: value[source][:256] for key, source in
                        (("email", "email"), ("plan", "subscriptionType"))
                        if isinstance(value.get(source), str)}}
-        return {"loggedIn": agy_login_status(binary, environment, cancel)}
+        return agy_login_status_detail(binary, environment, cancel)
 
 
 def credential_file(path):
@@ -3015,29 +3015,45 @@ def stop_process_group(process):
 
 
 def agy_login_status(binary, environment, cancel=None):
-    """Reopen the real interactive CLI without sending a prompt or billing tokens.
+    return agy_login_status_detail(binary, environment, cancel).get("loggedIn")
 
-    agy has no documented machine-readable auth status command. Only an explicit
-    authenticated banner is proof; an unfamiliar renderer returns unknown.
-    """
+
+def agy_login_status_detail(binary, environment, cancel=None):
+    """Check Antigravity login via `agy login --status`, falling back to PTY probe for older CLIs."""
     def cancelled():
         return cancel is not None and getattr(cancel, "is_set", lambda: False)() is True
 
     if cancelled():
-        return None
+        return {"loggedIn": None}
     if environment.get("GEMINI_API_KEY") or environment.get("GOOGLE_API_KEY"):
-        return True
+        return {"loggedIn": True}
+    probe_env = {**environment, "BROWSER": "false", "NO_COLOR": "1"}
+    try:
+        probe = subprocess.run([binary, "login", "--status"], env=probe_env,
+                               capture_output=True, text=True, timeout=10)
+        combined = (probe.stdout or "") + "\n" + (probe.stderr or "")
+        unsupported = re.search(r"unknown (?:command|flag)|flag provided but not defined|unrecognized", combined, re.I)
+        if not unsupported:
+            if probe.returncode == 0:
+                email_match = re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}", combined, re.I)
+                result = {"loggedIn": True}
+                if email_match:
+                    result["email"] = email_match.group(0)[:256]
+                return result
+            return {"loggedIn": False}
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     home = Path(environment.get("HOME") or Path.home())
-    # Gemini CLI's OAuth cache. agy itself currently uses the OS keyring.
+    # Gemini CLI's OAuth cache (fallback when `agy login --status` is unavailable).
     if credential_file(home / ".gemini/oauth_creds.json"):
-        return True
+        return {"loggedIn": True}
     vertex = environment.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true")
     adc_enabled = environment.get("AGY_ADC_AUTH", "").lower() in ("1", "true")
     if vertex or adc_enabled:
         adc = environment.get("GOOGLE_APPLICATION_CREDENTIALS")
         config = Path(environment.get("CLOUDSDK_CONFIG") or home / ".config/gcloud")
         if credential_file(adc if adc else config / "application_default_credentials.json"):
-            return True
+            return {"loggedIn": True}
     import pty
     import select
     master, slave = pty.openpty()
@@ -3046,10 +3062,10 @@ def agy_login_status(binary, environment, cancel=None):
     try:
         try:
             process = subprocess.Popen([binary], stdin=slave, stdout=slave, stderr=slave,
-                                       env={**environment, "BROWSER": "false", "NO_COLOR": "1"},
+                                       env=probe_env,
                                        start_new_session=True)
         except OSError:
-            return None  # Probe failure is unknown, not an authenticated session.
+            return {"loggedIn": None}  # Probe failure is unknown, not an authenticated session.
         os.close(slave)
         slave = None
         started = last_byte = time.monotonic()
@@ -3075,19 +3091,237 @@ def agy_login_status(binary, environment, cancel=None):
             output += chunk.decode("utf-8", errors="replace")
             plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
             if re.search(r"(?:logged|signed)\s+in\s+as\b|authenticated\s+as\b", plain, re.I):
-                return True
+                email_match = re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}", plain, re.I)
+                result = {"loggedIn": True}
+                if email_match:
+                    result["email"] = email_match.group(0)[:256]
+                return result
             if re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Free|Personal|Business|Enterprise)[^)]*\)", plain, re.I):
-                return True
+                email_match = re.search(r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}", plain, re.I)
+                result = {"loggedIn": True}
+                if email_match:
+                    result["email"] = email_match.group(0)[:256]
+                return result
             if auth_required(plain, "antigravity") or re.search(
                     r"\bsign[ -]in to continue\b|\b(?:select|choose) (?:an? |your )?auth(?:entication)? method\b", plain, re.I):
-                return False
-        return None
+                return {"loggedIn": False}
+        return {"loggedIn": None}
     finally:
         os.close(master)
         if slave is not None:
             os.close(slave)
         if process is not None:
             stop_process_group(process)
+
+
+class AntigravityAccountStore:
+    """Metadata-only multi-account profiles for Antigravity CLI.
+
+    The 'default' account uses the user's normal HOME & OS keyring.
+    Additional accounts use an isolated HOME under ~/.config/remote-cli/antigravity-accounts/<id>
+    with DBUS_SESSION_BUS_ADDRESS disabled so agy stores each account's OAuth token
+    separately in <homeDir>/.gemini/antigravity-cli/antigravity-oauth-token while
+    symlinking brain/conversations/settings.json back to the user's real ~/.gemini/antigravity-cli.
+    """
+    SHARED_ENTRIES = (
+        "brain", "conversations", "settings.json", "builtin", "bin",
+        "annotations", "implicit", "conversation_summaries.db",
+        "conversation_summaries.db-shm", "conversation_summaries.db-wal",
+        "presence", "history.jsonl",
+    )
+
+    def __init__(self, directory=None, home=None):
+        self.home = Path(home or Path.home()).resolve()
+        self.directory = Path(directory or self.home / ".config/remote-cli/antigravity-accounts").resolve()
+        self.registry_path = self.directory / "registry.json"
+        self._lock = threading.Lock()
+
+    def _read_locked(self):
+        data = {"activeId": "default", "accounts": []}
+        try:
+            fd = os.open(str(self.registry_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return data
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                    stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > MAX_RECORD):
+                raise ValueError("Invalid Antigravity account registry")
+            loaded = json.load(stream)
+        if not isinstance(loaded, dict):
+            return data
+        accounts = []
+        for row in loaded.get("accounts", []):
+            if not isinstance(row, dict):
+                continue
+            aid = row.get("id")
+            label = row.get("label")
+            if (isinstance(aid, str) and re.fullmatch(r"agy-[a-z0-9-]{1,32}", aid)
+                    and isinstance(label, str) and label.strip()):
+                accounts.append({
+                    "id": aid,
+                    "label": label.strip()[:48],
+                    "createdAt": row.get("createdAt") or "",
+                })
+        active_id = loaded.get("activeId")
+        valid_ids = {"default", *(a["id"] for a in accounts)}
+        return {"activeId": active_id if active_id in valid_ids else "default", "accounts": accounts}
+
+    def _save_locked(self, data):
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(str(self.directory), 0o700)
+        private_file(self.registry_path, encode(data))
+
+    def account_home(self, aid):
+        if aid == "default":
+            return self.home
+        if not isinstance(aid, str) or not re.fullmatch(r"agy-[a-z0-9-]{1,32}", aid):
+            raise ValueError("ID tài khoản Antigravity không hợp lệ.")
+        return (self.directory / aid).resolve()
+
+    def is_valid_home_dir(self, path):
+        try:
+            resolved = Path(path).resolve()
+            return (resolved.parent == self.directory
+                    and re.fullmatch(r"agy-[a-z0-9-]{1,32}", resolved.name) is not None)
+        except OSError:
+            return False
+
+    def ensure_overlay(self, aid):
+        if aid == "default":
+            return self.home
+        home_dir = self.account_home(aid)
+        agy_dir = home_dir / ".gemini" / "antigravity-cli"
+        agy_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(str(home_dir), 0o700)
+        os.chmod(str(agy_dir), 0o700)
+        real_agy = self.home / ".gemini" / "antigravity-cli"
+        for name in self.SHARED_ENTRIES:
+            src = real_agy / name
+            dst = agy_dir / name
+            if src.exists() and not dst.exists() and not dst.is_symlink():
+                try:
+                    os.symlink(src, dst)
+                except OSError:
+                    pass
+        return home_dir
+
+    def env_for(self, aid, base=None):
+        env = dict(os.environ if base is None else base)
+        if aid == "default":
+            return env
+        home_dir = self.ensure_overlay(aid)
+        env["HOME"] = str(home_dir)
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent"
+        env.pop("GEMINI_API_KEY", None)
+        env.pop("GOOGLE_API_KEY", None)
+        return env
+
+    def active_id(self):
+        with self._lock:
+            return self._read_locked()["activeId"]
+
+    def active_env(self, base=None):
+        return self.env_for(self.active_id(), base)
+
+    def entries(self):
+        with self._lock:
+            data = self._read_locked()
+        active_id = data["activeId"]
+        rows = [{
+            "id": "default",
+            "label": "Mặc định",
+            "isDefault": True,
+            "active": active_id == "default",
+            "homeDir": None,
+        }]
+        for item in data["accounts"]:
+            aid = item["id"]
+            rows.append({
+                "id": aid,
+                "label": item["label"],
+                "isDefault": False,
+                "active": active_id == aid,
+                "homeDir": str(self.account_home(aid)),
+            })
+        return rows
+
+    def add(self, label):
+        if not isinstance(label, str):
+            raise ValueError("Tên tài khoản không hợp lệ.")
+        cleaned = re.sub(r"\s+", " ", label.strip())
+        if not cleaned or len(cleaned) > 48:
+            raise ValueError("Tên tài khoản phải dài 1–48 ký tự.")
+        slug = re.sub(r"[^a-z0-9]+", "-", cleaned.lower()).strip("-")[:18] or "account"
+        with self._lock:
+            data = self._read_locked()
+            if len(data["accounts"]) >= 12:
+                raise ValueError("Tối đa 12 tài khoản Antigravity.")
+            if any(row["label"].lower() == cleaned.lower() for row in data["accounts"]):
+                raise ValueError("Tên tài khoản đã tồn tại.")
+            aid = f"agy-{slug}-{uuid.uuid4().hex[:6]}"
+            data["accounts"].append({
+                "id": aid,
+                "label": cleaned,
+                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
+            self._save_locked(data)
+        home_dir = self.ensure_overlay(aid)
+        return {
+            "id": aid,
+            "label": cleaned,
+            "isDefault": False,
+            "active": False,
+            "loggedIn": False,
+            "email": None,
+            "homeDir": str(home_dir),
+        }
+
+    def activate(self, aid):
+        with self._lock:
+            data = self._read_locked()
+            valid = {"default", *(row["id"] for row in data["accounts"])}
+            if aid not in valid:
+                raise KeyError(aid)
+            data["activeId"] = aid
+            self._save_locked(data)
+        if aid != "default":
+            self.ensure_overlay(aid)
+        return aid
+
+    def delete(self, aid):
+        if aid == "default":
+            raise ValueError("Không thể xoá tài khoản mặc định.")
+        with self._lock:
+            data = self._read_locked()
+            kept = [row for row in data["accounts"] if row["id"] != aid]
+            if len(kept) == len(data["accounts"]):
+                raise KeyError(aid)
+            data["accounts"] = kept
+            if data["activeId"] == aid:
+                data["activeId"] = "default"
+            self._save_locked(data)
+        home_dir = self.account_home(aid)
+        if home_dir.exists() and home_dir.parent == self.directory:
+            # Remove only the isolated overlay directory (symlinks are unlinked, never followed).
+            shutil.rmtree(home_dir, ignore_errors=True)
+        return data["activeId"]
+
+    def logout(self, aid, binary, base=None):
+        env = self.env_for(aid, base)
+        if binary:
+            try:
+                subprocess.run([binary, "logout"], env={**env, "BROWSER": "false", "NO_COLOR": "1"},
+                               capture_output=True, text=True, timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if aid != "default":
+            token_path = self.account_home(aid) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+            try:
+                if token_path.exists() and not token_path.is_symlink():
+                    token_path.unlink()
+            except OSError:
+                pass
 
 
 MAX_DEVICE_PASSWORDS = 16
@@ -3191,14 +3425,22 @@ def auth_cli(args):
         if args.auth_backend == "codex" and args.auth_action not in ("status", "login"):
             raise ValueError("Codex only supports ChatGPT device login")
         config = getattr(args, "auth_config_dir", None)
-        if config and (args.auth_backend != "claude" or not os.path.isabs(config)):
+        if config and (args.auth_backend not in ("claude", "antigravity") or not os.path.isabs(config)):
             raise ValueError("Invalid account directory")
-        scoped = config and Path(config).resolve() != (Path.home() / ".claude").resolve()
-        credentials = BackendCredentials(Path(config) / "remote-cli" if scoped else None)
-        base = {**os.environ, "CLAUDE_CONFIG_DIR": config} if config else None
-        if scoped:
-            base.pop("ANTHROPIC_API_KEY", None)
-            base.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        if args.auth_backend == "antigravity" and config:
+            store = AntigravityAccountStore()
+            if not store.is_valid_home_dir(config):
+                raise ValueError("Invalid Antigravity account directory")
+            aid = Path(config).resolve().name
+            credentials = BackendCredentials(Path(config) / "remote-cli")
+            base = store.env_for(aid, os.environ)
+        else:
+            scoped = config and Path(config).resolve() != (Path.home() / ".claude").resolve()
+            credentials = BackendCredentials(Path(config) / "remote-cli" if scoped else None)
+            base = {**os.environ, "CLAUDE_CONFIG_DIR": config} if config else None
+            if scoped:
+                base.pop("ANTHROPIC_API_KEY", None)
+                base.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
         if args.auth_action == "save":
             credentials.save(args.auth_backend, sys.stdin.read(8194).strip())
             print('{"ok":true}')
@@ -5651,7 +5893,23 @@ class AntigravityAdapter:
 
     @property
     def env(self):
-        return self.bridge.credentials.environment("antigravity", self.base_env)
+        base = self.bridge.credentials.environment("antigravity", self.base_env)
+        store = getattr(self.bridge, "agy_accounts", None)
+        return store.active_env(base) if store is not None else base
+
+    def reset_for_account_switch(self):
+        with self.active_client_lock:
+            client = self.active_client
+            self.active_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+        self.auth_at = None
+        self.auth_signature = None
+        self.logged_in = None
+        self.bridge.info_cache = None
 
     def login_status(self, force=False):
         signature = self.bridge.credentials.signature("antigravity")
@@ -5664,7 +5922,7 @@ class AntigravityAdapter:
             value = None
             if self.binary:
                 try:
-                    status = self.bridge.credentials.status("antigravity", self.binary, self.base_env,
+                    status = self.bridge.credentials.status("antigravity", self.binary, self.env,
                                                             cancel=getattr(self.bridge, "closed", None))
                     value = status.get("loggedIn")
                 except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
@@ -9921,6 +10179,8 @@ class Bridge:
                         self.db.execute("UPDATE " + table + " SET session=? WHERE session=?", (value["id"], sid))
                 self.db.commit()
         self.credentials = BackendCredentials(self.state / "credentials" if state is not None else None)
+        self.agy_accounts = AntigravityAccountStore(
+            self.state / "antigravity-accounts" if state is not None else None, home=self.home)
         self.auth_signature = None
         self.claude_disabled = binary is False
         self.binary = None if self.claude_disabled else binary or find_claude()
@@ -10659,6 +10919,67 @@ class Bridge:
         # the independent session snapshot has actually been verified.
         rows = self.claude_account_info(check_auth, refresh, time.monotonic() + 1)
         return [row for row in rows if include_hidden or not row["hidden"]]
+
+    def list_antigravity_accounts(self, refresh=False, check_auth=True):
+        entries = self.agy_accounts.entries()
+        binary = self.agy.binary
+        if not check_auth or not binary:
+            return [{**row, "loggedIn": None, "email": None} for row in entries]
+
+        def probe(row):
+            env = self.agy_accounts.env_for(row["id"], self.agy.base_env)
+            try:
+                detail = agy_login_status_detail(binary, env, cancel=self.closed)
+                return {**row, "loggedIn": detail.get("loggedIn"), "email": detail.get("email")}
+            except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+                return {**row, "loggedIn": None, "email": None}
+
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(entries)))) as pool:
+            return list(pool.map(probe, entries))
+
+    def add_antigravity_account(self, body):
+        if not isinstance(body, dict):
+            raise ApiError(400, "invalid_request", "Dữ liệu tài khoản không hợp lệ.")
+        try:
+            row = self.agy_accounts.add(body.get("label"))
+        except ValueError as error:
+            raise ApiError(400, "invalid_account", str(error))
+        self.accounts_changed()
+        return row
+
+    def activate_antigravity_account(self, aid):
+        try:
+            self.agy_accounts.activate(aid)
+        except KeyError:
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Antigravity.")
+        except ValueError as error:
+            raise ApiError(400, "invalid_account", str(error))
+        self.agy.reset_for_account_switch()
+        self.accounts_changed()
+        return {"ok": True, "activeId": aid}
+
+    def logout_antigravity_account(self, aid):
+        entries = {row["id"] for row in self.agy_accounts.entries()}
+        if aid not in entries:
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Antigravity.")
+        self.agy_accounts.logout(aid, self.agy.binary, self.agy.base_env)
+        if self.agy_accounts.active_id() == aid:
+            self.agy.reset_for_account_switch()
+        self.accounts_changed()
+        return {"ok": True, "id": aid, "loggedIn": False}
+
+    def delete_antigravity_account(self, aid):
+        was_active = self.agy_accounts.active_id() == aid
+        try:
+            active_id = self.agy_accounts.delete(aid)
+        except KeyError:
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Antigravity.")
+        except ValueError as error:
+            raise ApiError(400, "invalid_account", str(error))
+        if was_active:
+            self.agy.reset_for_account_switch()
+        self.accounts_changed()
+        return {"ok": True, "activeId": active_id}
 
     def update_terminal_ids(self):
         # Compatibility for embedders: process discovery belongs to refresh_snapshot.
@@ -19333,6 +19654,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == ["accounts"]:
                     result = bridge.list_accounts(include_hidden=query.get("includeHidden") == ["1"],
                         refresh=query.get("refresh") == ["1"], check_auth=query.get("auth") != ["false"])
+                elif path == ["antigravity", "accounts"]:
+                    result = bridge.list_antigravity_accounts(
+                        refresh=query.get("refresh") == ["1"], check_auth=query.get("auth") != ["false"])
                 elif path == ["sessions"]:
                     try:
                         limit = int(query.get("limit", ["200"])[0])
@@ -19397,6 +19721,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.terminal_queue.cancel(path[1], path[3]))
                 elif len(path) == 2 and path[0] == "accounts":
                     self.respond(200, bridge.hide_account(path[1], query.get("mode", ["hide"])[0]))
+                elif len(path) == 3 and path[0] == "antigravity" and path[1] == "accounts":
+                    self.respond(200, bridge.delete_antigravity_account(path[2]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "resume-at":
                     self.respond(200, bridge.cancel_resume(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "attach":
@@ -19438,6 +19764,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(200, bridge.restore_account(path[1]))
                 elif len(path) == 3 and path[0] == "accounts" and path[2] == "logout":
                     self.respond(200, bridge.logout_account(path[1]))
+                elif path == ["antigravity", "accounts"]:
+                    self.respond(201, bridge.add_antigravity_account(self.body()))
+                elif len(path) == 4 and path[0] == "antigravity" and path[1] == "accounts" and path[3] == "activate":
+                    self.respond(200, bridge.activate_antigravity_account(path[2]))
+                elif len(path) == 4 and path[0] == "antigravity" and path[1] == "accounts" and path[3] == "logout":
+                    self.respond(200, bridge.logout_antigravity_account(path[2]))
                 elif path == ["sessions"]:
                     self.respond(201, bridge.create(self.body()))
                 elif path == ["sessions", "disk", "delete"]:

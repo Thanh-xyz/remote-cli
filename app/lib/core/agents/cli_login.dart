@@ -240,7 +240,7 @@ class LoginOutput {
       caseSensitive: false,
     ).hasMatch(_plain);
     succeeded = RegExp(
-      r'login successful|successfully (?:logged|signed) in|logged in as|signed in as|authentication (?:successful|complete)|[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Free|Personal|Business|Enterprise)[^)]*\)',
+      r'login (?:successful|complete)|successfully (?:logged|signed) in|logged in as|signed in as|authentication (?:successful|complete)|[\w.%+-]+@[\w.-]+\.[a-z]{2,}\s*\((?:Google AI |Google OAuth|Free|Personal|Business|Enterprise)[^)]*\)',
       caseSensitive: false,
     ).hasMatch(_plain);
     failed = RegExp(

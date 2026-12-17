@@ -1,0 +1,132 @@
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import rc_bridge
+
+
+def _make_fake_agy(directory: Path, script_body: str) -> str:
+    path = directory / "fake_agy.sh"
+    path.write_text("#!/usr/bin/env bash\n" + script_body, encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+class AntigravityAuthAndAccountsTest(unittest.TestCase):
+    def test_command_uses_no_browser_and_status(self):
+        creds = rc_bridge.BackendCredentials()
+        self.assertEqual(
+            creds.command("antigravity", "/usr/bin/agy", login=True),
+            ["/usr/bin/agy", "login", "--no-browser"],
+        )
+        self.assertEqual(
+            creds.command("antigravity", "/usr/bin/agy", login=False),
+            ["/usr/bin/agy", "login", "--status"],
+        )
+
+    def test_agy_login_status_detail_signed_in_with_email(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = _make_fake_agy(
+                Path(td),
+                'if [ "$1" = "login" ] && [ "$2" = "--status" ]; then\n'
+                '  echo "Signed in as dev.user@example.com (Google OAuth)."\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 1\n',
+            )
+            detail = rc_bridge.agy_login_status_detail(fake, {"HOME": td})
+            self.assertEqual(detail, {"loggedIn": True, "email": "dev.user@example.com"})
+
+    def test_agy_login_status_detail_logged_out(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = _make_fake_agy(
+                Path(td),
+                'if [ "$1" = "login" ] && [ "$2" = "--status" ]; then\n'
+                '  echo "Not signed in." >&2\n'
+                '  exit 1\n'
+                'fi\n'
+                'exit 1\n',
+            )
+            detail = rc_bridge.agy_login_status_detail(fake, {"HOME": td})
+            self.assertEqual(detail, {"loggedIn": False})
+
+    def test_account_store_lifecycle_and_overlay_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            real_agy = home / ".gemini" / "antigravity-cli"
+            (real_agy / "brain").mkdir(parents=True)
+            (real_agy / "settings.json").write_text('{"modelProvider":""}', encoding="utf-8")
+            (real_agy / "antigravity-oauth-token").write_text("REAL_TOKEN", encoding="utf-8")
+
+            store = rc_bridge.AntigravityAccountStore(
+                directory=Path(td) / "agy-accounts",
+                home=home,
+            )
+
+            # Default entry exists and is active initially
+            entries = store.entries()
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["id"], "default")
+            self.assertTrue(entries[0]["isDefault"])
+            self.assertTrue(entries[0]["active"])
+
+            # Add secondary account
+            added = store.add("Work Account")
+            aid = added["id"]
+            self.assertTrue(aid.startswith("agy-work-account-"))
+            self.assertFalse(added["isDefault"])
+            self.assertFalse(added["active"])
+
+            # Registry permissions must be 0600
+            mode = stat.S_IMODE(store.registry_path.stat().st_mode)
+            self.assertEqual(mode, 0o600)
+
+            # Overlay symlinks shared data but NEVER symlinks oauth token
+            overlay_agy = Path(added["homeDir"]) / ".gemini" / "antigravity-cli"
+            self.assertTrue((overlay_agy / "brain").is_symlink())
+            self.assertTrue((overlay_agy / "settings.json").is_symlink())
+            self.assertFalse((overlay_agy / "antigravity-oauth-token").exists())
+
+            # Env for secondary account isolates HOME and disables DBUS keyring
+            env = store.env_for(aid, {"PATH": "/usr/bin", "GEMINI_API_KEY": "ignored"})
+            self.assertEqual(env["HOME"], added["homeDir"])
+            self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/nonexistent")
+            self.assertNotIn("GEMINI_API_KEY", env)
+
+            # Activate secondary account
+            store.activate(aid)
+            self.assertEqual(store.active_id(), aid)
+
+            # Duplicate label rejected
+            with self.assertRaises(ValueError):
+                store.add("work account")
+
+            # Cannot delete default
+            with self.assertRaises(ValueError):
+                store.delete("default")
+
+            # Deleting active account reverts activeId to default without touching real brain/
+            new_active = store.delete(aid)
+            self.assertEqual(new_active, "default")
+            self.assertEqual(store.active_id(), "default")
+            self.assertFalse(Path(added["homeDir"]).exists())
+            self.assertTrue((real_agy / "brain").is_dir())
+            self.assertTrue((real_agy / "antigravity-oauth-token").is_file())
+
+    def test_is_valid_home_dir_rejects_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = rc_bridge.AntigravityAccountStore(
+                directory=Path(td) / "agy-accounts",
+                home=Path(td) / "home",
+            )
+            self.assertFalse(store.is_valid_home_dir("/etc/passwd"))
+            self.assertFalse(store.is_valid_home_dir(str(Path(td) / "agy-accounts" / "..")))
+            self.assertTrue(store.is_valid_home_dir(str(Path(td) / "agy-accounts" / "agy-work-1a2b3c")))
+
+
+if __name__ == "__main__":
+    unittest.main()

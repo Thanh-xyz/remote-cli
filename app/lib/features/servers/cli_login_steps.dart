@@ -58,6 +58,18 @@ class CliLoginSteps extends ConsumerWidget {
                     ?.binary !=
                 null)
           ClaudeAccountsLogin(serverId: serverId, accounts: accounts),
+        if ((backendId == null || backendId == AgentBackendId.antigravity) &&
+            ref
+                    .watch(connectionManagerProvider)[serverId]
+                    ?.enabledBackends
+                    .contains(AgentBackendId.antigravity) ==
+                true &&
+            ref
+                    .watch(connectionManagerProvider)[serverId]
+                    ?.backends[AgentBackendId.antigravity]
+                    ?.binary !=
+                null)
+          AntigravityAccountsSection(serverId: serverId),
         if ((backendId == null || backendId == AgentBackendId.codex) &&
             ref
                     .watch(connectionManagerProvider)[serverId]
@@ -856,6 +868,13 @@ class _CliLoginCardState extends State<CliLoginCard> {
                       key: const ValueKey('login-device-code-codex'),
                     ),
                 ],
+                if (id == AgentBackendId.antigravity)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 8),
+                    child: Text(
+                      'Mở liên kết Google bên dưới để đăng nhập, sau đó sao chép mã xác nhận (hoặc URL callback) dán vào ô bên dưới.',
+                    ),
+                  ),
                 if (state.output.isNotEmpty)
                   Container(
                     constraints: const BoxConstraints(maxHeight: 180),
@@ -934,7 +953,7 @@ class _CliLoginCardState extends State<CliLoginCard> {
                 Wrap(
                   spacing: 8,
                   children: [
-                    if (!deviceAuth) ...[
+                    if (!deviceAuth && id != AgentBackendId.antigravity) ...[
                       IconButton(
                         tooltip: 'Lựa chọn trước',
                         onPressed: () => flow.sendControl('\x1b[A'),
@@ -1031,6 +1050,514 @@ class _CliLoginCardState extends State<CliLoginCard> {
       );
     },
   );
+}
+
+final antigravityAccountsProvider = FutureProvider.autoDispose
+    .family<List<AntigravityAccount>, String>((ref, serverId) async {
+      final connection = await ref.watch(
+        bridgeTransportProvider(serverId).future,
+      );
+      if (connection == null) return const [];
+      try {
+        return await connection.client.antigravityAccounts();
+      } on RcBridgeException {
+        return const [];
+      }
+    }, retry: (count, error) => null);
+
+class AntigravityAccountsSection extends ConsumerStatefulWidget {
+  const AntigravityAccountsSection({super.key, required this.serverId});
+  final String serverId;
+
+  @override
+  ConsumerState<AntigravityAccountsSection> createState() =>
+      _AntigravityAccountsSectionState();
+}
+
+class _AntigravityAccountsSectionState
+    extends ConsumerState<AntigravityAccountsSection> {
+  final _working = <String>{};
+  String? _autoLoginId;
+  String? _error;
+  bool _adding = false;
+
+  Future<void> _reload() async {
+    ref.invalidate(antigravityAccountsProvider(widget.serverId));
+    await ref.read(antigravityAccountsProvider(widget.serverId).future);
+    if (mounted) {
+      ref.invalidate(bridgeBackendsProvider(widget.serverId));
+      unawaited(
+        ref
+            .read(cliAuthProvider(widget.serverId).notifier)
+            .flowFor(AgentBackendId.antigravity)
+            ?.check(),
+      );
+    }
+  }
+
+  Future<void> _add() async {
+    final controller = TextEditingController();
+    final label = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Thêm tài khoản Antigravity'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'Tên gợi nhớ',
+            hintText: 'Ví dụ: Work, Cá nhân…',
+          ),
+          onSubmitted: (v) => Navigator.pop(context, v.trim()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Huỷ'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, controller.text.trim()),
+            child: const Text('Thêm'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (label == null || label.isEmpty || !mounted) return;
+    setState(() {
+      _adding = true;
+      _error = null;
+    });
+    try {
+      final connection = await ref.read(
+        bridgeTransportProvider(widget.serverId).future,
+      );
+      if (connection == null) throw StateError('Bridge chưa kết nối');
+      final created = await connection.client.addAntigravityAccount(label);
+      if (!mounted) return;
+      setState(() => _autoLoginId = created.id);
+      await _reload();
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is RcBridgeException
+              ? error.message
+              : 'Không thêm được tài khoản Antigravity.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _adding = false);
+    }
+  }
+
+  Future<void> _activate(AntigravityAccount account) async {
+    setState(() {
+      _working.add(account.id);
+      _error = null;
+    });
+    try {
+      final connection = await ref.read(
+        bridgeTransportProvider(widget.serverId).future,
+      );
+      if (connection == null) throw StateError('Bridge chưa kết nối');
+      await connection.client.activateAntigravityAccount(account.id);
+      if (mounted) await _reload();
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is RcBridgeException
+              ? error.message
+              : 'Không chuyển được tài khoản.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _working.remove(account.id));
+    }
+  }
+
+  Future<void> _logout(AntigravityAccount account) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Đăng xuất ${account.label}?'),
+        content: const Text(
+          'Xoá phiên đăng nhập Antigravity của tài khoản này trên server. Dữ liệu hội thoại vẫn được giữ.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Huỷ'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Đăng xuất'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _working.add(account.id);
+      _error = null;
+    });
+    try {
+      final connection = await ref.read(
+        bridgeTransportProvider(widget.serverId).future,
+      );
+      if (connection == null) throw StateError('Bridge chưa kết nối');
+      await connection.client.logoutAntigravityAccount(account.id);
+      if (mounted) await _reload();
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is RcBridgeException
+              ? error.message
+              : 'Không đăng xuất được tài khoản.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _working.remove(account.id));
+    }
+  }
+
+  Future<void> _delete(AntigravityAccount account) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Xoá tài khoản ${account.label}?'),
+        content: const Text(
+          'Xoá cấu hình tài khoản này khỏi danh sách. Lịch sử hội thoại chung vẫn được giữ nguyên.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Huỷ'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Xoá'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _working.add(account.id);
+      _error = null;
+    });
+    try {
+      final connection = await ref.read(
+        bridgeTransportProvider(widget.serverId).future,
+      );
+      if (connection == null) throw StateError('Bridge chưa kết nối');
+      await connection.client.deleteAntigravityAccount(account.id);
+      if (mounted) await _reload();
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error is RcBridgeException
+              ? error.message
+              : 'Không xoá được tài khoản.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _working.remove(account.id));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final asyncAccounts = ref.watch(
+      antigravityAccountsProvider(widget.serverId),
+    );
+    final binary = ref
+        .watch(connectionManagerProvider)[widget.serverId]
+        ?.backends[AgentBackendId.antigravity]
+        ?.binary;
+    final accounts = asyncAccounts.asData?.value ?? const <AntigravityAccount>[];
+    if (binary == null) return const SizedBox.shrink();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 8, bottom: 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Tài khoản Antigravity',
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ),
+              IconButton(
+                tooltip: 'Làm mới danh sách tài khoản',
+                onPressed: asyncAccounts.isLoading
+                    ? null
+                    : () => unawaited(_reload().catchError((Object _) {})),
+                icon: const Icon(Icons.refresh, size: 20),
+              ),
+            ],
+          ),
+        ),
+        if (_error != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              _error!,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        if (asyncAccounts.isLoading && accounts.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 8),
+            child: LinearProgressIndicator(),
+          ),
+        for (final account in accounts)
+          _AntigravityAccountTile(
+            key: ValueKey('agy-account-${account.id}'),
+            serverId: widget.serverId,
+            account: account,
+            binary: binary,
+            working: _working.contains(account.id),
+            autoLogin: _autoLoginId == account.id,
+            onLoginStarted: () => _autoLoginId = null,
+            onLoggedIn: _reload,
+            onActivate: () => _activate(account),
+            onLogout: () => _logout(account),
+            onDelete: account.isDefault ? null : () => _delete(account),
+          ),
+        OutlinedButton.icon(
+          key: const ValueKey('add-antigravity-account'),
+          onPressed: _adding ? null : _add,
+          icon: _adding
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.person_add_alt_1),
+          label: Text(
+            _adding ? 'Đang thêm tài khoản…' : 'Thêm tài khoản Antigravity',
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _AntigravityAccountTile extends ConsumerStatefulWidget {
+  const _AntigravityAccountTile({
+    super.key,
+    required this.serverId,
+    required this.account,
+    required this.binary,
+    required this.working,
+    required this.autoLogin,
+    required this.onLoginStarted,
+    required this.onLoggedIn,
+    required this.onActivate,
+    required this.onLogout,
+    this.onDelete,
+  });
+
+  final String serverId;
+  final AntigravityAccount account;
+  final String binary;
+  final bool working;
+  final bool autoLogin;
+  final VoidCallback onLoginStarted;
+  final Future<void> Function() onLoggedIn;
+  final VoidCallback onActivate;
+  final VoidCallback onLogout;
+  final VoidCallback? onDelete;
+
+  @override
+  ConsumerState<_AntigravityAccountTile> createState() =>
+      _AntigravityAccountTileState();
+}
+
+class _AntigravityAccountTileState
+    extends ConsumerState<_AntigravityAccountTile> {
+  CliLoginFlow? _flow;
+  CliLoginPhase? _lastPhase;
+  bool _showLogin = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.autoLogin) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          widget.onLoginStarted();
+          _startLogin();
+        }
+      });
+    }
+  }
+
+  void _startLogin() {
+    if (widget.working) return;
+    final ssh = ref
+        .read(connectionManagerProvider.notifier)
+        .sshFor(widget.serverId);
+    if (ssh == null) return;
+    final baseService = ref.read(cliLoginServiceProvider)(ssh);
+    final service = widget.account.homeDir == null
+        ? baseService
+        : baseService.forConfigDir(widget.account.homeDir!);
+    _flow ??= CliLoginFlow(
+      AgentBackendId.antigravity,
+      widget.binary,
+      service,
+    )..addListener(_onFlowChanged);
+    setState(() => _showLogin = true);
+    _flow!.chooseLogin();
+    unawaited(_flow!.start());
+  }
+
+  void _onFlowChanged() {
+    final phase = _flow?.state.phase;
+    if (phase == CliLoginPhase.loggedIn && phase != _lastPhase) {
+      unawaited(widget.onLoggedIn().catchError((Object _) {}));
+    }
+    if (mounted) {
+      setState(() {
+        if (phase == CliLoginPhase.loggedIn || phase == CliLoginPhase.skipped) {
+          _showLogin = false;
+        }
+      });
+    }
+    _lastPhase = phase;
+  }
+
+  @override
+  void dispose() {
+    _flow?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final account = widget.account;
+    final theme = Theme.of(context);
+    final statusText = account.loggedIn == true
+        ? (account.email ?? 'Đã đăng nhập')
+        : account.loggedIn == false
+        ? 'Chưa đăng nhập'
+        : 'Chưa xác định';
+    final statusColor = account.loggedIn == true
+        ? Colors.green.shade700
+        : account.loggedIn == false
+        ? Colors.orange.shade800
+        : theme.colorScheme.onSurfaceVariant;
+    return Card(
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  account.active
+                      ? Icons.check_circle
+                      : Icons.account_circle_outlined,
+                  color: account.active ? Colors.green : null,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              account.label,
+                              style: theme.textTheme.titleSmall,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (account.active) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.green.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                'Đang dùng',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: Colors.green.shade800,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        statusText,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: statusColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (widget.working)
+                  const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                if (!account.active)
+                  FilledButton.tonal(
+                    onPressed: widget.working ? null : widget.onActivate,
+                    child: const Text('Dùng tài khoản này'),
+                  ),
+                OutlinedButton(
+                  onPressed: widget.working ? null : _startLogin,
+                  child: Text(
+                    account.loggedIn == true ? 'Đăng nhập lại' : 'Đăng nhập',
+                  ),
+                ),
+                if (account.loggedIn == true)
+                  TextButton(
+                    onPressed: widget.working ? null : widget.onLogout,
+                    child: const Text('Đăng xuất'),
+                  ),
+                if (widget.onDelete != null)
+                  TextButton(
+                    onPressed: widget.working ? null : widget.onDelete,
+                    child: const Text('Xoá'),
+                  ),
+              ],
+            ),
+            if (_showLogin && _flow != null) ...[
+              const SizedBox(height: 8),
+              CliLoginCard(
+                flow: _flow!,
+                openBrowser: ref.watch(cliBrowserOpenerProvider),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 Future<void> _openBrowser(BuildContext context, Uri uri) async {
