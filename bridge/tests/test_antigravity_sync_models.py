@@ -178,6 +178,28 @@ class AntigravitySyncAndModelsTest(unittest.TestCase):
             else:
                 os.environ["HOME"] = old_home
 
+    def test_terminal_queue_find_prefers_exact_agy_session_over_cwd_fallback(self):
+        conv_id = str(uuid.uuid4())
+        sid = "agy:" + conv_id
+        session = {"id": sid, "backend": "antigravity", "directory": str(self.work)}
+        tq = self.bridge.terminal_queue
+        orig_terminals, orig_call = tq.terminals, tq.call
+        tq.terminals = lambda: [
+            {"backend": "agy", "cwd": str(self.work), "socket": "/tmp/a.sock"},
+            {"backend": "agy", "cwd": str(self.work), "socket": "/tmp/b.sock"},
+        ]
+        tq.call = lambda sock, **kw: (
+            {"ok": True, "state": "idle", "draft": False, "session": conv_id}
+            if sock == "/tmp/a.sock"
+            else {"ok": True, "state": "idle", "draft": False, "session": None}
+        )
+        try:
+            found = tq.find(session)
+            self.assertIsNotNone(found)
+            self.assertEqual(found[0], "/tmp/a.sock")
+        finally:
+            tq.terminals, tq.call = orig_terminals, orig_call
+
 
 if __name__ == "__main__":
     unittest.main()

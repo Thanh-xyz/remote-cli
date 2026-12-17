@@ -7732,7 +7732,8 @@ class TerminalQueue:
                 return None
             session_dir = session.get("directory")
             session_real = os.path.realpath(session_dir) if isinstance(session_dir, str) and session_dir else None
-            matches = []
+            exact_matches = []
+            cwd_matches = []
             for terminal in self.terminals():
                 if terminal.get("backend") != "agy":
                     continue
@@ -7743,11 +7744,13 @@ class TerminalQueue:
                 if not status.get("ok"):
                     continue
                 if status.get("session") == native:
-                    matches.append((terminal["socket"], status))
+                    exact_matches.append((terminal["socket"], status))
                 elif (status.get("session") is None and session_real and
                       os.path.realpath(str(terminal.get("cwd", ""))) == session_real):
-                    matches.append((terminal["socket"], status))
-            return matches[0] if len(matches) == 1 else None
+                    cwd_matches.append((terminal["socket"], status))
+            if exact_matches:
+                return exact_matches[0] if len(exact_matches) == 1 else None
+            return cwd_matches[0] if len(cwd_matches) == 1 else None
         return None
 
     def rows(self, sid):
