@@ -78,6 +78,11 @@ class ChatPreferencesController extends Notifier<ChatPreferences> {
     agent: state.agent,
     attachments: state.attachments,
   );
+  void clearModel() => state = ChatPreferences(
+    draft: state.draft,
+    agent: state.agent,
+    attachments: state.attachments,
+  );
   void agent(String value) => state = ChatPreferences(
     draft: state.draft,
     model: state.model,

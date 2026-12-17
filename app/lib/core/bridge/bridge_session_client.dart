@@ -384,6 +384,10 @@ class BridgeSessionClient extends OpencodeClient
     'turnComplete': message.turnComplete,
     'interrupted': message.interrupted,
     'finish': ?message.finish,
+    if (message.model != null && message.model!.isNotEmpty) ...{
+      'modelID': message.model,
+      'providerID': backend.name,
+    },
     if (message.tokens.isNotEmpty) 'tokens': message.tokens,
     if (message.interrupted) 'error': {'message': 'Lượt chạy đã dừng.'},
   };

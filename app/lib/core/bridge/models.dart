@@ -440,6 +440,7 @@ class BridgeMessage {
       turnComplete = json['turnComplete'] == true,
       interrupted = json['interrupted'] == true,
       finish = json['finish'] as String?,
+      model = json['model'] as String?,
       tokens = json['tokens'] is Map<String, dynamic>
           ? Map.unmodifiable(bridgeObject(json['tokens']))
           : const {},
@@ -458,6 +459,7 @@ class BridgeMessage {
   final bool turnComplete;
   final bool interrupted;
   final String? finish;
+  final String? model;
   final Map<String, dynamic> tokens;
   final List<BridgePart> parts;
 }

@@ -8982,6 +8982,12 @@ class LiveSessionWatcher:
             cursor = entry.get("probe_cursor", 0) % max(1, len(files))
             batch = (files[cursor:cursor + self.FILE_BUDGET] + files[:cursor])[:min(self.FILE_BUDGET, len(files))]
             entry["probe_cursor"] = cursor + len(batch)
+            if spec["kind"] == "antigravity-transcript" and len(files) > len(batch):
+                seen = {name for name, _ in batch}
+                recent = sorted(files, key=lambda item: item[1][0], reverse=True)[:16]
+                for item in recent:
+                    if item[0] not in seen:
+                        batch.append(item)
             for name, fingerprint in batch:
                 try:
                     info = os.stat(name)
@@ -9497,7 +9503,8 @@ class LiveSessionWatcher:
             if not isinstance(value, dict):
                 continue
             fingerprint = (value.get("updatedAt"), value.get("title"),
-                           value.get("status"), value.get("state"))
+                           value.get("status"), value.get("state"),
+                           value.get("model"), value.get("liveOnTerminal"))
             if baseline:
                 self.known.setdefault(self._key("antigravity", sid), fingerprint)
             else:

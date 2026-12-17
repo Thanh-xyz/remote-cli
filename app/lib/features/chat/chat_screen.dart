@@ -1106,6 +1106,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         }
       },
     );
+    ref.listen(
+      chatControllerProvider(_key).select(
+        (value) => value.lastModel?.modelId ?? value.sessionModel,
+      ),
+      (before, next) {
+        if (before != null && next != null && before != next) {
+          final picked = ref.read(chatPreferencesProvider(_key)).model;
+          if (picked != null && picked.modelId != next) {
+            ref.read(chatPreferencesProvider(_key).notifier).clearModel();
+          }
+        }
+      },
+    );
     final backend = widget.lane.backend;
     final canAttach =
         capabilities.bgAttach &&

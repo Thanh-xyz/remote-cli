@@ -409,6 +409,36 @@ def peer_uid(connection):
     return struct.unpack_from("=II", data)[1]
 
 
+_AGY_UUID_RE = re.compile(
+    r"/(?:presence|conversations)/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\.(?:lock|db)$"
+)
+
+
+def _agy_presence_session(pid):
+    """Discover the exact Antigravity conversation UUID held open by this child PID."""
+    if not isinstance(pid, int) or pid <= 1:
+        return None
+    fd_dir = "/proc/%d/fd" % pid
+    try:
+        entries = os.listdir(fd_dir)
+    except OSError:
+        return None
+    fallback = None
+    for name in entries:
+        try:
+            target = os.readlink(os.path.join(fd_dir, name))
+        except OSError:
+            continue
+        match = _AGY_UUID_RE.search(target)
+        if not match:
+            continue
+        if target.endswith(".lock"):
+            return match.group(1)
+        if fallback is None:
+            fallback = match.group(1)
+    return fallback
+
+
 def _agy_transcript_busy(session_id):
     """True when an explicit agy conversation's transcript ends in an active turn."""
     brain = os.path.expanduser("~/.gemini/antigravity-cli/brain")
@@ -538,7 +568,8 @@ class Wrapper:
                     state = claude_state_for_session(self.config, self.session)
                 session = self.session
         elif self.backend == "agy":
-            state, session = agy_state(self.started_at, self.last_output_at, self.session)
+            active_session = self.session or _agy_presence_session(self.pid)
+            state, session = agy_state(self.started_at, self.last_output_at, active_session)
         else:
             state, session = "unknown", None
         self.draft.observe(state)
