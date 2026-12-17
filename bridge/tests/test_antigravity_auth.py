@@ -138,6 +138,68 @@ class AntigravityAuthAndAccountsTest(unittest.TestCase):
             self.assertFalse(store.is_valid_home_dir(str(Path(td) / "agy-accounts" / "..")))
             self.assertTrue(store.is_valid_home_dir(str(Path(td) / "agy-accounts" / "agy-work-1a2b3c")))
 
+    def test_rcc_agy_active_env_tracks_active_account_and_overrides(self):
+        import importlib.machinery
+        import importlib.util
+
+        rcc_path = Path(__file__).resolve().parents[1] / "rcc"
+        loader = importlib.machinery.SourceFileLoader("rcc_mod", str(rcc_path))
+        spec = importlib.util.spec_from_loader("rcc_mod", loader)
+        rcc_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(rcc_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td) / "home"
+            real_agy = fake_home / ".gemini" / "antigravity-cli"
+            (real_agy / "brain").mkdir(parents=True)
+            (fake_home / ".gemini" / "config" / "skills").mkdir(parents=True)
+            (fake_home / ".gitconfig").write_text("[user]\nname = Test\n", encoding="utf-8")
+            (fake_home / ".ssh").mkdir()
+
+            store = rc_bridge.AntigravityAccountStore(home=fake_home)
+            added = store.add("Work Two")
+            aid = added["id"]
+            overlay = Path(added["homeDir"])
+            (overlay / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified").write_text(
+                "TOK", encoding="utf-8"
+            )
+
+            # While active is default, rcc leaves HOME untouched
+            env_default, label_default = rcc_mod.agy_active_env(
+                base={"PATH": "/usr/bin", "HOME": str(fake_home)}, home=str(fake_home)
+            )
+            self.assertIsNone(label_default)
+            self.assertEqual(env_default["HOME"], str(fake_home))
+
+            # Activate secondary account -> rcc switches child HOME, symlinks dotfiles & unified token
+            store.activate(aid)
+            env_work, label_work = rcc_mod.agy_active_env(
+                base={"PATH": "/usr/bin", "HOME": str(fake_home), "GEMINI_API_KEY": "k"},
+                home=str(fake_home),
+            )
+            self.assertEqual(label_work, "Work Two")
+            self.assertEqual(env_work["HOME"], str(overlay.resolve()))
+            self.assertEqual(env_work["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/nonexistent")
+            self.assertNotIn("GEMINI_API_KEY", env_work)
+            self.assertTrue((overlay / ".gitconfig").is_symlink())
+            self.assertTrue((overlay / ".ssh").is_symlink())
+            self.assertTrue((overlay / ".gemini" / "config").is_symlink())
+            self.assertTrue((overlay / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").is_symlink())
+
+            # RCC_AGY_ACCOUNT=default forces default even when Work Two is active
+            env_override, label_override = rcc_mod.agy_active_env(
+                base={"PATH": "/usr/bin", "HOME": str(fake_home), "RCC_AGY_ACCOUNT": "default"},
+                home=str(fake_home),
+            )
+            self.assertIsNone(label_override)
+            self.assertEqual(env_override["HOME"], str(fake_home))
+
+            # Deleting account unlinks symlinks without deleting real dotfiles
+            store.delete(aid)
+            self.assertTrue((fake_home / ".gitconfig").is_file())
+            self.assertTrue((fake_home / ".ssh").is_dir())
+            self.assertTrue((fake_home / ".gemini" / "config" / "skills").is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

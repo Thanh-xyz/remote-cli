@@ -3127,7 +3127,17 @@ class AntigravityAccountStore:
         "brain", "conversations", "settings.json", "builtin", "bin",
         "annotations", "implicit", "conversation_summaries.db",
         "conversation_summaries.db-shm", "conversation_summaries.db-wal",
-        "presence", "history.jsonl",
+        "presence", "history.jsonl", "plugin_cli_shims", "daemon",
+    )
+    SHARED_GEMINI_ENTRIES = (
+        "config", "bin", "antigravity", "antigravity-ide",
+    )
+    SHARED_HOME_ENTRIES = (
+        ".config", ".local", ".ssh", ".gitconfig", ".git-credentials",
+        ".bashrc", ".profile", ".bash_profile", ".zshrc", ".npmrc",
+        ".nvm", ".cargo", ".rustup", ".pub-cache", ".codex", ".claude",
+        ".claude.json", ".gnupg", ".netrc", ".docker", ".kube", ".aws",
+        ".remotecli",
     )
 
     def __init__(self, directory=None, home=None):
@@ -3199,6 +3209,24 @@ class AntigravityAccountStore:
         for name in self.SHARED_ENTRIES:
             src = real_agy / name
             dst = agy_dir / name
+            if src.exists() and not dst.exists() and not dst.is_symlink():
+                try:
+                    os.symlink(src, dst)
+                except OSError:
+                    pass
+        real_gemini = self.home / ".gemini"
+        gemini_dir = home_dir / ".gemini"
+        for name in self.SHARED_GEMINI_ENTRIES:
+            src = real_gemini / name
+            dst = gemini_dir / name
+            if src.exists() and not dst.exists() and not dst.is_symlink():
+                try:
+                    os.symlink(src, dst)
+                except OSError:
+                    pass
+        for name in self.SHARED_HOME_ENTRIES:
+            src = self.home / name
+            dst = home_dir / name
             if src.exists() and not dst.exists() and not dst.is_symlink():
                 try:
                     os.symlink(src, dst)

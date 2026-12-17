@@ -38,8 +38,9 @@ CARD_KEYS = re.compile(rb"(?:\x1b\[[A-D]|\x1b|\r|\t|[1-9])+\Z")
 NON_INTERACTIVE = {
     "claude": {"-p", "--print", "-v", "--version", "-h", "--help", "agents", "auth", "auto-mode", "config",
                "doctor", "install", "mcp", "plugin", "plugins", "project", "setup-token", "update", "upgrade"},
-    "agy": {"-p", "--print", "-v", "--version", "-h", "--help", "auth", "changelog", "config", "doctor",
-            "help", "install", "mcp", "models", "plugin", "plugins", "update"},
+    "agy": {"-p", "--print", "-v", "--version", "-h", "--help", "acp", "auth", "changelog",
+            "config", "doctor", "help", "install", "login", "logout", "mcp", "models",
+            "plugin", "plugins", "update", "usage"},
 }
 
 
@@ -755,14 +756,138 @@ def find_backend(backend):
     return None
 
 
-def run_wrapped(backend, arguments, session=None, binary=None):
+_AGY_ACCOUNT_ID_RE = re.compile(r"^agy-[a-z0-9-]{1,32}$")
+_AGY_SHARED_ENTRIES = (
+    "brain", "conversations", "settings.json", "builtin", "bin",
+    "annotations", "implicit", "conversation_summaries.db",
+    "conversation_summaries.db-shm", "conversation_summaries.db-wal",
+    "presence", "history.jsonl", "plugin_cli_shims", "daemon",
+)
+_AGY_SHARED_GEMINI_ENTRIES = ("config", "bin", "antigravity", "antigravity-ide")
+_AGY_SHARED_HOME_ENTRIES = (
+    ".config", ".local", ".ssh", ".gitconfig", ".git-credentials",
+    ".bashrc", ".profile", ".bash_profile", ".zshrc", ".npmrc",
+    ".nvm", ".cargo", ".rustup", ".pub-cache", ".codex", ".claude",
+    ".claude.json", ".gnupg", ".netrc", ".docker", ".kube", ".aws",
+    ".remotecli",
+)
+
+
+def _ensure_agy_overlay_links(real_home, home_dir):
+    """Keep isolated Antigravity account HOME synced with shared data & user dotfiles."""
+    agy_dir = os.path.join(home_dir, ".gemini", "antigravity-cli")
+    real_agy = os.path.join(real_home, ".gemini", "antigravity-cli")
+    os.makedirs(agy_dir, mode=0o700, exist_ok=True)
+    for name in _AGY_SHARED_ENTRIES:
+        src = os.path.join(real_agy, name)
+        dst = os.path.join(agy_dir, name)
+        if os.path.exists(src) and not os.path.exists(dst) and not os.path.islink(dst):
+            try:
+                os.symlink(src, dst)
+            except OSError:
+                pass
+    real_gemini = os.path.join(real_home, ".gemini")
+    gemini_dir = os.path.join(home_dir, ".gemini")
+    for name in _AGY_SHARED_GEMINI_ENTRIES:
+        src = os.path.join(real_gemini, name)
+        dst = os.path.join(gemini_dir, name)
+        if os.path.exists(src) and not os.path.exists(dst) and not os.path.islink(dst):
+            try:
+                os.symlink(src, dst)
+            except OSError:
+                pass
+    for name in _AGY_SHARED_HOME_ENTRIES:
+        src = os.path.join(real_home, name)
+        dst = os.path.join(home_dir, name)
+        if os.path.exists(src) and not os.path.exists(dst) and not os.path.islink(dst):
+            try:
+                os.symlink(src, dst)
+            except OSError:
+                pass
+    unified = os.path.join(agy_dir, "antigravity-oauth-token-unified")
+    legacy = os.path.join(agy_dir, "antigravity-oauth-token")
+    if os.path.isfile(unified) and not os.path.exists(legacy) and not os.path.islink(legacy):
+        try:
+            os.symlink("antigravity-oauth-token-unified", legacy)
+        except OSError:
+            pass
+
+
+def agy_active_env(base=None, home=None):
+    """Build child env for `agy` matching the active account chosen on remote-cli.
+
+    Reads ~/.config/remote-cli/antigravity-accounts/registry.json (owned by current uid,
+    mode 0600). Supports RCC_AGY_ACCOUNT=<id|label|default> to override per-command.
+    Returns (env_dict, active_label_or_None).
+    """
+    env = dict(os.environ if base is None else base)
+    real_home = os.path.realpath(home or env.get("RCC_REAL_HOME") or os.path.expanduser("~"))
+    accounts_dir = os.path.join(real_home, ".config", "remote-cli", "antigravity-accounts")
+    registry_path = os.path.join(accounts_dir, "registry.json")
+    try:
+        fd = os.open(registry_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return env, None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                    stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 1024 * 1024):
+                return env, None
+            data = json.load(stream)
+    except (OSError, ValueError):
+        return env, None
+    if not isinstance(data, dict):
+        return env, None
+    accounts = {}
+    by_label = {}
+    for row in data.get("accounts", []):
+        if not isinstance(row, dict):
+            continue
+        aid = row.get("id")
+        label = row.get("label")
+        if isinstance(aid, str) and _AGY_ACCOUNT_ID_RE.match(aid) and isinstance(label, str) and label.strip():
+            accounts[aid] = label.strip()
+            by_label[label.strip().lower()] = aid
+    override = (env.get("RCC_AGY_ACCOUNT") or "").strip()
+    if override:
+        if override.lower() == "default":
+            return env, None
+        active_id = override if override in accounts else by_label.get(override.lower())
+    else:
+        active_id = data.get("activeId")
+    if not active_id or active_id == "default" or active_id not in accounts:
+        return env, None
+    home_dir = os.path.realpath(os.path.join(accounts_dir, active_id))
+    if os.path.dirname(home_dir) != os.path.realpath(accounts_dir):
+        return env, None
+    if not os.path.isdir(home_dir):
+        return env, None
+    try:
+        _ensure_agy_overlay_links(real_home, home_dir)
+    except OSError:
+        pass
+    env["HOME"] = home_dir
+    env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent"
+    env.pop("GEMINI_API_KEY", None)
+    env.pop("GOOGLE_API_KEY", None)
+    env["RCC_REAL_HOME"] = real_home
+    env["RCC_AGY_ACCOUNT_ID"] = active_id
+    env["RCC_AGY_ACCOUNT_LABEL"] = accounts[active_id]
+    return env, accounts[active_id]
+
+
+def run_wrapped(backend, arguments, session=None, binary=None, env=None):
     binary = binary or find_backend(backend) or backend
     directory, config = rcc_paths()
     original = termios.tcgetattr(0)
     pid, master = pty.fork()
     if pid == 0:
         try:
-            os.execv(binary, [backend] + arguments)
+            if env is not None:
+                os.execve(binary, [backend] + arguments, env)
+            else:
+                os.execv(binary, [backend] + arguments)
         except OSError as error:
             os.write(2, ("rcc: không chạy được %s: %s\n" % (backend, error.strerror)).encode())
             os._exit(127)
@@ -1138,16 +1263,21 @@ def main(argv):
             if not os.isatty(0) or not os.isatty(1):
                 return run_detached(backend, arguments, session=native, binary=binary)
             return run_wrapped(backend, arguments, session=native, binary=binary)
+        child_env = None
+        if backend == "agy":
+            child_env, _account_label = agy_active_env()
         if (not os.isatty(0) or not os.isatty(1) or
                 any(value in NON_INTERACTIVE[backend] for value in arguments[:1]) or
                 any(value in ("-p", "--print") for value in arguments)):
+            if child_env is not None:
+                os.execve(binary, [backend] + arguments, child_env)
             os.execv(binary, [backend] + arguments)
         session = None
         if backend == "agy":
             for index, word in enumerate(arguments):
                 if word == "--conversation" and index + 1 < len(arguments):
                     session = arguments[index + 1]
-        return run_wrapped(backend, arguments, session=session, binary=binary)
+        return run_wrapped(backend, arguments, session=session, binary=binary, env=child_env)
     except FileNotFoundError:
         sys.stderr.write("rcc: không tìm thấy %s.\n" % backend)
         return EXIT_CLI_NOT_FOUND
