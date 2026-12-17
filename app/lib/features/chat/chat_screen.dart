@@ -761,6 +761,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
+  Future<void> _chooseModelLevel(
+    ChatState state,
+    ModelVariantGroup group,
+    ChatModel? model,
+  ) async {
+    final chosen = await showModelLevelPicker(
+      context: context,
+      group: group,
+      selected: model,
+    );
+    if (chosen != null && mounted) {
+      await _perform(() => _controller.selectModel(chosen));
+    }
+  }
+
   void _chooseAgent(ChatState state, String? agent) =>
       showCupertinoModalPopup<void>(
         context: context,
@@ -1245,6 +1260,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final catalogModel = state.options.models
         .where((option) => option.id == model?.id)
         .firstOrNull;
+    final variantGroup = capabilities.models
+        ? findModelVariantGroup(state.options.models, model)
+        : null;
+    final modelLabel =
+        variantGroup?.baseName ?? model?.name ?? model?.modelId ?? 'Model';
+    final modelLevelLabel = variantGroup?.levelOf(model);
+    final hasModelLevels = variantGroup != null && variantGroup.levels.length > 1;
     final modelImageInput =
         widget.lane.backend != AgentBackendId.codex ||
         catalogModel?.imageInput == true;
@@ -1488,10 +1510,25 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                             Flexible(
                               flex: 4,
                               child: ChatControl(
-                                label: model?.name ?? model?.modelId ?? 'Model',
+                                label: modelLabel,
                                 tooltip: 'Chọn model',
                                 dropdown: true,
                                 onPressed: () => _chooseModel(state, model),
+                              ),
+                            ),
+                          if (hasModelLevels)
+                            Flexible(
+                              flex: 2,
+                              child: ChatControl(
+                                key: const ValueKey('chat-effort-control'),
+                                label: modelLevelLabel ?? 'Mức độ',
+                                tooltip: 'Chọn mức độ',
+                                dropdown: true,
+                                onPressed: () => _chooseModelLevel(
+                                  state,
+                                  variantGroup,
+                                  model,
+                                ),
                               ),
                             ),
                           if (capabilities.agents)

@@ -149,6 +149,35 @@ class BridgeAccount {
   final BridgeAccountLimit? limit;
 }
 
+class AntigravityAccount {
+  const AntigravityAccount({
+    required this.id,
+    required this.label,
+    required this.isDefault,
+    required this.active,
+    this.loggedIn,
+    this.email,
+    this.homeDir,
+  });
+
+  AntigravityAccount.fromJson(Map<String, dynamic> json)
+    : id = json['id'] as String,
+      label = json['label'] as String,
+      isDefault = json['isDefault'] == true,
+      active = json['active'] == true,
+      loggedIn = json['loggedIn'] as bool?,
+      email = json['email'] as String?,
+      homeDir = json['homeDir'] as String?;
+
+  final String id;
+  final String label;
+  final bool isDefault;
+  final bool active;
+  final bool? loggedIn;
+  final String? email;
+  final String? homeDir;
+}
+
 class BridgeAccountLimit {
   BridgeAccountLimit.fromJson(Map<String, dynamic> json)
     : blocked = json['blocked'] == true,
