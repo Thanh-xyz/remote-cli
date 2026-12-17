@@ -389,12 +389,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       }
       if (text.trim().isEmpty) return;
       final mode = _sendNow ? TerminalQueueMode.now : TerminalQueueMode.idle;
+      final pickedModel = ref.read(chatPreferencesProvider(_key)).model;
+      final queueModel =
+          pickedModel != null &&
+              pickedModel.providerId == widget.lane.backend.name
+          ? pickedModel.modelId
+          : null;
       if (!mounted) return;
       _text.clear();
       ref.read(chatPreferencesProvider(_key).notifier).draft('');
       final sent = await ref
           .read(terminalQueueControllerProvider(_queueKey).notifier)
-          .enqueue(text, mode: mode);
+          .enqueue(text, mode: mode, model: queueModel);
       if (!mounted) return;
       if (!sent) {
         _text.text = text;
@@ -1094,6 +1100,31 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ? selectedClient
         : null;
     final queueState = ref.watch(terminalQueueControllerProvider(_queueKey));
+    ref.listen(
+      chatControllerProvider(_key).select((value) => value.liveOnTerminal),
+      (before, next) {
+        if (before != next && capabilities.terminalQueue) {
+          unawaited(
+            ref
+                .read(terminalQueueControllerProvider(_queueKey).notifier)
+                .refresh(silent: true),
+          );
+        }
+      },
+    );
+    ref.listen(
+      chatControllerProvider(_key).select(
+        (value) => value.lastModel?.modelId ?? value.sessionModel,
+      ),
+      (before, next) {
+        if (before != null && next != null && before != next) {
+          final picked = ref.read(chatPreferencesProvider(_key)).model;
+          if (picked != null && picked.modelId != next) {
+            ref.read(chatPreferencesProvider(_key).notifier).clearModel();
+          }
+        }
+      },
+    );
     final backend = widget.lane.backend;
     final canAttach =
         capabilities.bgAttach &&
@@ -1381,7 +1412,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   child: Text(
                     state.externalReadOnly
                         ? 'Phiên Codex đang mở ở terminal — chỉ xem. Hãy đóng phiên terminal để tiếp tục.'
-                        : widget.lane.backend != AgentBackendId.claude
+                        : !capabilities.terminalQueue
                         ? 'Phiên đang mở ở terminal.'
                         : queueMode
                         ? 'Phiên mở qua rcc — tin nhắn vào hàng đợi terminal, gửi khi rảnh hoặc chọn gửi ngay.'

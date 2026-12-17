@@ -39,6 +39,7 @@ class FakeQueueGateway implements TerminalQueueGateway {
     required String id,
     required String text,
     required TerminalQueueMode mode,
+    String? model,
   }) async {
     if (enqueueGate case final gate?) await gate.future;
     if (enqueueError case final error?) throw error;

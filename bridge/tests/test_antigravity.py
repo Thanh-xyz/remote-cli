@@ -101,6 +101,7 @@ class AntigravityTest(unittest.TestCase):
         self.assertEqual(agy["capabilities"], {"sessions": True, "prompt": True, "interrupt": True, "models": False,
                                                "stream": True, "resume": True, "permissions": True,
                                                "history": True, "permissionMode": "interactive", "imageInput": True,
+                                               "terminalQueue": True,
                                                "archive": True, "complete": True, "forceArchive": True, "bgAttach": True,
                                                "sessionTree": True, "permissionAutomation": True,
                                                "compact": False,

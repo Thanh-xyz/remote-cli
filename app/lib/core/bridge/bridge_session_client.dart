@@ -384,6 +384,10 @@ class BridgeSessionClient extends OpencodeClient
     'turnComplete': message.turnComplete,
     'interrupted': message.interrupted,
     'finish': ?message.finish,
+    if (message.model != null && message.model!.isNotEmpty) ...{
+      'modelID': message.model,
+      'providerID': backend.name,
+    },
     if (message.tokens.isNotEmpty) 'tokens': message.tokens,
     if (message.interrupted) 'error': {'message': 'Lượt chạy đã dừng.'},
   };
@@ -481,15 +485,19 @@ class BridgeSessionClient extends OpencodeClient
 
   @override
   Future<ChatOptions> chatOptions({required String directory}) async {
-    if (backend == AgentBackendId.codex && capabilities.models) {
+    if ((backend == AgentBackendId.codex ||
+            backend == AgentBackendId.antigravity) &&
+        capabilities.models) {
       try {
         final response = await bridge.request(
           'GET',
           '/models',
-          query: {'backend': 'codex'},
+          query: {'backend': backend.name},
         );
         if (response is! List) {
-          throw const FormatException('Danh sách model Codex không hợp lệ.');
+          throw FormatException(
+            'Danh sách model ${backend.label} không hợp lệ.',
+          );
         }
         final rows = response.map(bridgeObject).toList();
         ChatModel model(Map<String, dynamic> row) => ChatModel(
@@ -575,7 +583,9 @@ class BridgeSessionClient extends OpencodeClient
     try {
       var session = _sessions[local(sessionId)];
       if (backend == AgentBackendId.codex ||
-          backend == AgentBackendId.claude && session?.liveOnTerminal == true) {
+          (backend == AgentBackendId.claude ||
+                  backend == AgentBackendId.antigravity) &&
+              session?.liveOnTerminal == true) {
         session = await refreshSession(sessionId);
       }
       void checkTerminalBusy(BridgeSession? session) {
@@ -803,11 +813,13 @@ class BridgeSessionClient extends OpencodeClient
     required String id,
     required String text,
     required TerminalQueueMode mode,
+    String? model,
   }) => bridge.enqueueTerminalQueue(
     local(sessionId),
     id: id,
     text: text,
     mode: mode,
+    model: model,
   );
 
   @override

@@ -4065,7 +4065,7 @@ def process_environments(processes, skip=(), cache=None):
         for pid in list(cache):
             if pid not in processes:
                 cache.pop(pid, None)
-    for pid, row in processes.items():
+    for pid, row in list(processes.items()):
         if pid in skip or row.get("backend") not in CLI_OPENER_VARIABLES:
             continue
         embedded = row.get("environment")
@@ -4276,7 +4276,7 @@ def remove_opencode_plugin(path):
 def excluded_processes(processes, roots):
     excluded = set(roots)
     children = {}
-    for pid, row in processes.items():
+    for pid, row in list(processes.items()):
         children.setdefault(row["ppid"], []).append(pid)
     todo = list(excluded)
     while todo:
@@ -4353,7 +4353,7 @@ def session_cli_processes(processes, session, excluded):
     found = {}
     if not getattr(processes, "available", True) or not backend or not native:
         return found
-    for pid, row in processes.items():
+    for pid, row in list(processes.items()):
         if pid in excluded or row.get("server") or row.get("shared"):
             continue
         if row.get("backend") == backend and row.get("nativeId") == native:
@@ -5621,6 +5621,8 @@ class AntigravityAdapter:
         self.status_modified = {}
         self.status_lock = threading.Lock()
         self.status_refresh_requested = threading.Event()
+        self.models_at, self.models_cache = None, []
+        self.models_lock = threading.Lock()
         self.acp, self.settings = False, False
         self.prompt_capabilities = {}
         self.capabilities = {"sessions": True, "prompt": True, "interrupt": True, "models": False,
@@ -5778,7 +5780,8 @@ class AntigravityAdapter:
             self.acp = re.search(r"\bacp\b", help_text) is not None
             if self.acp:
                 self.capabilities.update(stream=True, resume=True)
-            self.capabilities.update(permissions=self.acp,
+            self.capabilities.update(models=re.search(r"\bmodels\b", help_text) is not None,
+                                     permissions=self.acp,
                                      permissionMode="interactive" if self.acp else "configured-rules")
             if self.acp:
                 client = AgyACP(self, str(self.bridge.state.resolve()))
@@ -5926,6 +5929,29 @@ class AntigravityAdapter:
             result["loggedIn"] = self.logged_in
         return result
 
+    def last_transcript_model(self, native):
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return None
+        path = (self.bridge.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as stream:
+                stream.seek(max(0, size - 65536))
+                lines = stream.read().splitlines()
+        except OSError:
+            return None
+        for raw in reversed(lines):
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                model = entry.get("model")
+                if isinstance(model, str) and model.strip():
+                    return model.strip()
+        return None
+
     def sessions(self, discover=True):
         with self.bridge.lock:
             self.bridge.check_open()
@@ -5955,6 +5981,9 @@ class AntigravityAdapter:
                      else session_origin(row.get("entrypoint")),
                      "state": row.get("state") if row.get("state") in
                      ("running", "waiting", "finished", "stopped", "idle") else "idle"}
+            last_model = self.last_transcript_model(native_id)
+            if last_model:
+                value["model"] = last_model
             result[sid] = self.bridge.apply_lane_title(value)
         return result
 
@@ -6003,8 +6032,176 @@ class AntigravityAdapter:
             for message in self.history(session):
                 self.bridge.store_message(session["id"], message)
 
+    @staticmethod
+    def parse_models_output(output, image_input=False):
+        rows = []
+        seen = set()
+        modalities = ["text", "image"] if image_input else ["text"]
+        for raw in (output or "").splitlines():
+            line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw).strip()
+            if not line or "\t" not in line:
+                continue
+            model_id, display = [part.strip() for part in line.split("\t", 1)]
+            if not model_id or not display or " " in model_id or model_id in seen:
+                continue
+            seen.add(model_id)
+            rows.append({
+                "model": model_id,
+                "displayName": display,
+                "inputModalities": modalities,
+                "isDefault": len(rows) == 0,
+            })
+        return rows
+
+    def models(self, force=False):
+        self.profile()
+        if not self.binary:
+            return []
+        with self.models_lock:
+            if not force and self.models_at is not None and time.monotonic() - self.models_at < 300:
+                return list(self.models_cache)
+        try:
+            result = subprocess.run(
+                [self.binary, "models"],
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            parsed = self.parse_models_output(
+                result.stdout,
+                image_input=self.capabilities.get("imageInput") is True,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            parsed = []
+        with self.models_lock:
+            if parsed:
+                self.models_cache = parsed
+                self.models_at = time.monotonic()
+            return list(self.models_cache)
+
+    @staticmethod
+    def _extract_user_request(content):
+        if not isinstance(content, str):
+            return ""
+        match = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL)
+        return (match.group(1) if match else content).strip()
+
+    def _stored_user_ids(self, sid):
+        """Return [(normalized_text, message_id)] of user prompts stored by the bridge."""
+        try:
+            with self.bridge.lock:
+                self.bridge.check_open()
+                rows = self.bridge.db.execute(
+                    "SELECT id, value FROM messages WHERE session=? ORDER BY rowid",
+                    (sid,),
+                ).fetchall()
+        except Exception:
+            return []
+        result = []
+        for mid, raw in rows:
+            try:
+                msg = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(msg, dict) or msg.get("role") != "user":
+                continue
+            parts = msg.get("parts") or []
+            text = " ".join(
+                str(p.get("text", "")).strip()
+                for p in parts
+                if isinstance(p, dict) and p.get("type") == "text"
+            ).strip()
+            norm = " ".join(text.split())
+            if norm and isinstance(mid, str) and mid:
+                result.append((norm, mid))
+        return result
+
+    def transcript_messages(self, session):
+        native = self.conversation(session["id"])
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return []
+        path = (self.bridge.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            if not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
+                return []
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        stored_users = self._stored_user_ids(session["id"])
+        used_stored = set()
+        rows = []
+        for idx, raw in enumerate(lines):
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            kind = entry.get("type")
+            source = entry.get("source")
+            created = entry.get("created_at") if isinstance(entry.get("created_at"), str) else now()
+            mid = "agy:%s:%s:%d" % (native[:8], entry.get("step_index", idx), idx)
+            if kind == "USER_INPUT" and source == "USER_EXPLICIT":
+                text = self._extract_user_request(entry.get("content"))
+                if not text:
+                    continue
+                norm = " ".join(text.split())
+                for s_idx, (s_norm, s_id) in enumerate(stored_users):
+                    if s_idx not in used_stored and s_norm == norm:
+                        mid = s_id
+                        used_stored.add(s_idx)
+                        break
+                rows.append({
+                    "id": mid,
+                    "role": "user",
+                    "createdAt": created,
+                    "parts": [{"id": mid + ":0", "type": "text", "text": text}],
+                })
+            elif kind == "PLANNER_RESPONSE" and source == "MODEL":
+                parts = []
+                thinking = entry.get("thinking")
+                if isinstance(thinking, str) and thinking.strip():
+                    parts.append({"id": mid + ":r", "type": "reasoning", "text": thinking.strip()})
+                content = entry.get("content")
+                if isinstance(content, str) and content.strip():
+                    parts.append({"id": mid + ":t", "type": "text", "text": content.strip()})
+                for t_idx, call in enumerate(entry.get("tool_calls") or []):
+                    if not isinstance(call, dict):
+                        continue
+                    name = call.get("name") or call.get("tool") or "tool"
+                    parts.append({
+                        "id": mid + ":tool:" + str(t_idx),
+                        "type": "tool",
+                        "name": str(name),
+                        "status": "completed",
+                        "input": call.get("args") if isinstance(call.get("args"), dict) else {},
+                    })
+                if not parts:
+                    continue
+                message = {
+                    "id": mid,
+                    "role": "assistant",
+                    "createdAt": created,
+                    "parts": parts,
+                    "turnComplete": entry.get("status") == "DONE" and bool(isinstance(content, str) and content.strip()),
+                }
+                if isinstance(entry.get("model"), str) and entry["model"]:
+                    message["model"] = entry["model"]
+                rows.append(message)
+        return rows
+
     def messages(self, session, limit, before):
         sid = session["id"]
+        transcript_rows = self.transcript_messages(session)
+        if transcript_rows:
+            if before:
+                index = next((i for i, row in enumerate(transcript_rows) if row["id"] == before), 0)
+                transcript_rows = transcript_rows[:index]
+            return transcript_rows[-limit:]
         if not self.managed(sid) or session.get("liveOnTerminal") or session.get("liveKind") == "headless":
             rows = self.history(session)
             if before:
@@ -6764,7 +6961,7 @@ class CodexAdapter:
         available = getattr(processes, "available", True)
         owned = self.rpc is not None and not self.rpc.closed.is_set() and "cdx:" + native in self.loaded
         ambiguous = False
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             if pid in excluded or row.get("backend") != "codex":
                 continue
             owner = row.get("nativeId")
@@ -7456,6 +7653,8 @@ class TerminalQueue:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN mode TEXT NOT NULL DEFAULT 'idle'")
             if "interrupted" not in columns:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0")
+            if "model" not in columns:
+                bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN model TEXT")
             bridge.db.execute("UPDATE terminal_queue SET state='unknown', error=CASE WHEN text='/compact'"
                               " THEN 'compact_unconfirmed' ELSE 'inject_not_delivered' END WHERE state='sending'")
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -7535,7 +7734,8 @@ class TerminalQueue:
                 return None
             session_dir = session.get("directory")
             session_real = os.path.realpath(session_dir) if isinstance(session_dir, str) and session_dir else None
-            matches = []
+            exact_matches = []
+            cwd_matches = []
             for terminal in self.terminals():
                 if terminal.get("backend") != "agy":
                     continue
@@ -7546,11 +7746,13 @@ class TerminalQueue:
                 if not status.get("ok"):
                     continue
                 if status.get("session") == native:
-                    matches.append((terminal["socket"], status))
+                    exact_matches.append((terminal["socket"], status))
                 elif (status.get("session") is None and session_real and
                       os.path.realpath(str(terminal.get("cwd", ""))) == session_real):
-                    matches.append((terminal["socket"], status))
-            return matches[0] if len(matches) == 1 else None
+                    cwd_matches.append((terminal["socket"], status))
+            if exact_matches:
+                return exact_matches[0] if len(exact_matches) == 1 else None
+            return cwd_matches[0] if len(cwd_matches) == 1 else None
         return None
 
     def rows(self, sid):
@@ -7585,6 +7787,10 @@ class TerminalQueue:
 
     def add(self, sid, body):
         pid, text, mode = body.get("id"), body.get("text"), body.get("mode", "idle")
+        raw_model = body.get("model")
+        model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+        if model is not None and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", model):
+            raise ApiError(400, "invalid_request", "Model trong hàng đợi không hợp lệ.")
         if (not isinstance(pid, str) or not re.fullmatch(r"[\w-]{1,80}", pid) or mode not in ("idle", "now") or
                 not isinstance(text, str) or not text.strip() or len(text.encode("utf-8", "replace")) > 32768):
             raise ApiError(400, "invalid_request", "Tin nhắn trong hàng đợi không hợp lệ.")
@@ -7608,8 +7814,8 @@ class TerminalQueue:
                                           (sid,)).fetchone()[0] >= self.LIMIT:
                     raise ApiError(409, "queue_full", "Hàng đợi đã đầy; hãy huỷ bớt tin.")
                 self.bridge.db.execute(
-                    "INSERT INTO terminal_queue (id,session,text,state,created,mode)"
-                    " VALUES (?,?,?,'queued',?,?)", (pid, sid, text, now(), mode))
+                    "INSERT INTO terminal_queue (id,session,text,state,created,mode,model)"
+                    " VALUES (?,?,?,'queued',?,?,?)", (pid, sid, text, now(), mode, model))
         if mode == "now":
             self.interrupt_queued(session, terminal)
         self.wake.set()
@@ -7780,9 +7986,16 @@ class TerminalQueue:
         for raw in reversed(lines):
             try:
                 row = json.loads(raw)
+                kind = row.get("type")
+                if kind == "PLANNER_RESPONSE":
+                    if (isinstance(row.get("content"), str) and row["content"].strip()) or row.get("tool_calls"):
+                        return True
+                    continue
+                if kind == "USER_INPUT":
+                    return False
                 if (row.get("isSidechain") or row.get("isMeta") or
                         row.get("isVisibleInTranscriptOnly") is True or
-                        row.get("type") not in ("user", "assistant")):
+                        kind not in ("user", "assistant")):
                     continue
                 content = row["message"]["content"]
                 if row["type"] == "assistant":
@@ -7814,12 +8027,12 @@ class TerminalQueue:
                 if self.bridge.closed.is_set():
                     return
                 waiting = {}
-                for seq, sid, text, mode in self.bridge.db.execute(
-                        "SELECT seq,session,text,mode FROM terminal_queue WHERE state='queued' ORDER BY seq"):
+                for seq, sid, text, mode, model in self.bridge.db.execute(
+                        "SELECT seq,session,text,mode,model FROM terminal_queue WHERE state='queued' ORDER BY seq"):
                     current = waiting.get(sid)
                     if current is None or (mode == "now" and current[2] != "now"):
-                        waiting[sid] = (seq, text, mode)
-            for sid, (seq, text, _mode) in waiting.items():
+                        waiting[sid] = (seq, text, mode, model)
+            for sid, (seq, text, _mode, model) in waiting.items():
                 try:
                     session = self.bridge.session(sid, check_recovery=False)
                     terminal = self.find(session)
@@ -7837,6 +8050,12 @@ class TerminalQueue:
                 if not self.mark(seq, "sending", expected="queued"):
                     continue  # Cancelled meanwhile.
                 try:
+                    if session.get("backend") == "antigravity" and isinstance(model, str) and model:
+                        native = self.bridge.agy.conversation(sid)
+                        current_model = (self.bridge.agy.last_transcript_model(native) if native else None) or session.get("model")
+                        if current_model != model:
+                            self.call(terminal[0], op="send", text="/model " + model)
+                            self.bridge.closed.wait(0.4)
                     reply = self.call(terminal[0], op="send", text=text)
                 except (OSError, ValueError):
                     self.mark(seq, "unknown", "inject_not_delivered")
@@ -8778,6 +8997,12 @@ class LiveSessionWatcher:
             cursor = entry.get("probe_cursor", 0) % max(1, len(files))
             batch = (files[cursor:cursor + self.FILE_BUDGET] + files[:cursor])[:min(self.FILE_BUDGET, len(files))]
             entry["probe_cursor"] = cursor + len(batch)
+            if spec["kind"] == "antigravity-transcript" and len(files) > len(batch):
+                seen = {name for name, _ in batch}
+                recent = sorted(files, key=lambda item: item[1][0], reverse=True)[:16]
+                for item in recent:
+                    if item[0] not in seen:
+                        batch.append(item)
             for name, fingerprint in batch:
                 try:
                     info = os.stat(name)
@@ -9293,7 +9518,8 @@ class LiveSessionWatcher:
             if not isinstance(value, dict):
                 continue
             fingerprint = (value.get("updatedAt"), value.get("title"),
-                           value.get("status"), value.get("state"))
+                           value.get("status"), value.get("state"),
+                           value.get("model"), value.get("liveOnTerminal"))
             if baseline:
                 self.known.setdefault(self._key("antigravity", sid), fingerprint)
             else:
@@ -13102,7 +13328,7 @@ class Bridge:
                     "headless": headless, "readable": readable}
 
         records = {}
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             if pid in excluded or not row.get("backend"):
                 continue
             records[pid] = resolve(pid, row)
@@ -13151,7 +13377,7 @@ class Bridge:
                 if sid in suppressed:
                     pids.pop(pid, None)
 
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             if pid in excluded or not row.get("backend"):
                 continue
             record = records.get(pid)
@@ -13798,6 +14024,11 @@ class Bridge:
                 session.update(status="idle", state="stopped", liveOnTerminal=False)
             if self.agy.cached_statuses().get(native) == "active" and not stopped:
                 session.update(status="active", state="running", liveOnTerminal=True)
+            elif not stopped and self.terminal_queue.find(session) is not None:
+                session["liveOnTerminal"] = True
+            last_model = self.agy.last_transcript_model(native)
+            if last_model:
+                session["model"] = last_model
         external = self.process_live.get(sid)
         if external and (not signal_row or external["liveKind"] == "headless"):
             if session.get("backend") == "claude" and external["liveKind"] != "headless":
@@ -14527,7 +14758,7 @@ class Bridge:
                 return None
             return directory if isinstance(directory, str) and directory else None
 
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             backend = row.get("backend")
             if backend not in ("claude", "opencode"):
                 continue
@@ -18350,11 +18581,40 @@ class AntigravityACPProcess(ClaudeProcess):
                     values = []
                     for row in config.get("options", []):
                         values.extend(row.get("options", [row]))
-                    selected = next((row.get("value") for row in values if row.get("value") == model or row.get("name") == model), None)
+                    base_model = re.sub(r"-(?:xhigh|high|medium|low)$", "", model)
+                    selected = next(
+                        (row.get("value") for row in values
+                         if row.get("value") in (model, base_model) or row.get("name") == model),
+                        None,
+                    )
                     if selected is None:
                         raise ApiError(400, "agy_model_unavailable", "Model không có trong danh sách Antigravity ACP.")
                     self.client.call("session/set_config_option", {"sessionId": self.native,
                                                                   "configId": config["id"], "value": selected})
+                    effort_match = re.search(r"-(xhigh|high|medium|low)$", model)
+                    if effort_match and selected == base_model:
+                        effort = effort_match.group(1)
+                        effort_cfg = next(
+                            (row for row in setup.get("configOptions", []) if isinstance(row, dict) and
+                             (row.get("category") in ("thought_level", "reasoning_effort") or
+                              row.get("id") in ("effort", "reasoning", "thinking", "thought_level"))),
+                            None,
+                        )
+                        if effort_cfg:
+                            effort_vals = []
+                            for row in effort_cfg.get("options", []):
+                                effort_vals.extend(row.get("options", [row]))
+                            effort_sel = next(
+                                (row.get("value") for row in effort_vals
+                                 if isinstance(row.get("value"), str) and row.get("value").lower() == effort),
+                                None,
+                            )
+                            if effort_sel is not None:
+                                self.client.call("session/set_config_option", {
+                                    "sessionId": self.native,
+                                    "configId": effort_cfg["id"],
+                                    "value": effort_sel,
+                                })
                 else:
                     self.client.call("session/set_model", {"sessionId": self.native, "modelId": model})
         except (ApiError, ValueError, TypeError, AttributeError, KeyError):
@@ -18975,6 +19235,8 @@ class Handler(BaseHTTPRequestHandler):
                     with bridge.lock, bridge.codex.checked():
                         result = [{key: row[key] for key in ("model", "displayName", "inputModalities", "isDefault")}
                                   for row in bridge.codex.models()]
+                elif path == ["models"] and query.get("backend") == ["antigravity"]:
+                    result = bridge.agy.models()
                 else:
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
                 self.respond(200, result)
