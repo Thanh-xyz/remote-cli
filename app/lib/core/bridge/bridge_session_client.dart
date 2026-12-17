@@ -13,10 +13,11 @@ const terminalBusyMessage = 'Terminal đang xử lý — chờ xong mới gửi 
 
 // Preserve HTTP retry classification while exposing only safe attachment errors.
 class BridgePromptException extends OpencodeHttpException {
-  BridgePromptException(int statusCode, this.userMessage)
+  BridgePromptException(int statusCode, this.userMessage, {this.code})
     : super(statusCode, 'POST', '/sessions/{id}/prompt');
 
   final String userMessage;
+  final String? code;
 }
 
 class BridgeArchiveException extends StateError {
@@ -674,7 +675,18 @@ class BridgeSessionClient extends OpencodeClient
         if (_promptErrors.length > 128) {
           _promptErrors.remove(_promptErrors.keys.first);
         }
-        throw BridgePromptException(error.status ?? 409, message);
+        throw BridgePromptException(
+          error.status ?? 409,
+          message,
+          code: error.code,
+        );
+      }
+      if (error.code == 'session_busy') {
+        throw BridgePromptException(
+          error.status ?? 409,
+          error.message,
+          code: 'session_busy',
+        );
       }
       if (error.code == 'auth_required' || error.code == 'agy_auth_required') {
         bridge.reportAuthRequired(backend.name, local(sessionId));

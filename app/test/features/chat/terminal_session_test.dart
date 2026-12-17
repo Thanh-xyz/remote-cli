@@ -109,6 +109,7 @@ class _MetadataBridge extends RcBridgeClient {
     List<BridgeAttachment> attachments = const [],
     String? model,
     bool confirmActive = false,
+    bool queueIfBusy = false,
   }) async {
     confirmed.add(confirmActive);
     if (rejectionCode case final code?) {
