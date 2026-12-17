@@ -4065,7 +4065,7 @@ def process_environments(processes, skip=(), cache=None):
         for pid in list(cache):
             if pid not in processes:
                 cache.pop(pid, None)
-    for pid, row in processes.items():
+    for pid, row in list(processes.items()):
         if pid in skip or row.get("backend") not in CLI_OPENER_VARIABLES:
             continue
         embedded = row.get("environment")
@@ -4276,7 +4276,7 @@ def remove_opencode_plugin(path):
 def excluded_processes(processes, roots):
     excluded = set(roots)
     children = {}
-    for pid, row in processes.items():
+    for pid, row in list(processes.items()):
         children.setdefault(row["ppid"], []).append(pid)
     todo = list(excluded)
     while todo:
@@ -4353,7 +4353,7 @@ def session_cli_processes(processes, session, excluded):
     found = {}
     if not getattr(processes, "available", True) or not backend or not native:
         return found
-    for pid, row in processes.items():
+    for pid, row in list(processes.items()):
         if pid in excluded or row.get("server") or row.get("shared"):
             continue
         if row.get("backend") == backend and row.get("nativeId") == native:
@@ -6961,7 +6961,7 @@ class CodexAdapter:
         available = getattr(processes, "available", True)
         owned = self.rpc is not None and not self.rpc.closed.is_set() and "cdx:" + native in self.loaded
         ambiguous = False
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             if pid in excluded or row.get("backend") != "codex":
                 continue
             owner = row.get("nativeId")
@@ -13328,7 +13328,7 @@ class Bridge:
                     "headless": headless, "readable": readable}
 
         records = {}
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             if pid in excluded or not row.get("backend"):
                 continue
             records[pid] = resolve(pid, row)
@@ -13377,7 +13377,7 @@ class Bridge:
                 if sid in suppressed:
                     pids.pop(pid, None)
 
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             if pid in excluded or not row.get("backend"):
                 continue
             record = records.get(pid)
@@ -14758,7 +14758,7 @@ class Bridge:
                 return None
             return directory if isinstance(directory, str) and directory else None
 
-        for pid, row in processes.items():
+        for pid, row in list(processes.items()):
             backend = row.get("backend")
             if backend not in ("claude", "opencode"):
                 continue
