@@ -606,8 +606,11 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     if (attempt.detectingBackends) return;
     attempt.detectingBackends = true;
     final previousPhase = attempt.cliSetup;
-    attempt.cliSetup = CliSetupPhase.detecting;
-    _set(serverId, attempt, state[serverId] ?? const ServerConnection());
+    final silentRefresh = previousPhase == CliSetupPhase.complete;
+    if (!silentRefresh) {
+      attempt.cliSetup = CliSetupPhase.detecting;
+      _set(serverId, attempt, state[serverId] ?? const ServerConnection());
+    }
     for (final backend in ref.read(agentBackendsProvider).values) {
       try {
         final detected = await attempt.cancellation.bind(backend.detect(ssh));
@@ -623,7 +626,9 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
           attempt,
         );
       }
-      _set(serverId, attempt, state[serverId] ?? const ServerConnection());
+      if (!silentRefresh) {
+        _set(serverId, attempt, state[serverId] ?? const ServerConnection());
+      }
     }
     attempt.detectingBackends = false;
     attempt.cliSetup = previousPhase;
@@ -1284,6 +1289,92 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
             await checkHealth(id);
           }
         }(),
+    ]);
+  }
+
+  /// Active resync for one server: reconnects if disconnected/reconnecting,
+  /// or probes the live tunnel and replaces stale SSH routes immediately
+  /// (e.g. after iOS wakes from sleep or user taps the Đồng bộ button).
+  Future<void> resync(String serverId, {String reason = 'manual_retry'}) async {
+    final current = state[serverId];
+    final attempt = _attempts[serverId];
+    if (attempt == null ||
+        current == null ||
+        current.status == ConnectionStatus.idle ||
+        current.status == ConnectionStatus.failed) {
+      await connect(serverId);
+      return;
+    }
+    if (attempt.reconnecting) {
+      retryNow(serverId);
+      return;
+    }
+    if (attempt.running || current.status != ConnectionStatus.ready) {
+      return;
+    }
+    _transportRetries.add(serverId);
+    final alive = await _isTunnelResponsive(serverId, attempt);
+    if (!alive && _isCurrent(serverId, attempt)) {
+      if (attempt.routes != null) {
+        attempt.routes!.urgent.replace(reason);
+        attempt.routes!.bulk.replace(reason);
+      } else {
+        await connect(serverId);
+      }
+    }
+  }
+
+  Future<bool> _isTunnelResponsive(
+    String serverId,
+    _ConnectionAttempt attempt,
+  ) async {
+    final probes = <Future<void> Function()>[
+      if (attempt.opencode case final connection?)
+        () async {
+          await connection.client.health();
+        },
+      ...attempt.healthProbes.values,
+    ];
+    for (final probe in probes) {
+      if (!_isCurrent(serverId, attempt)) return true;
+      try {
+        await attempt.cancellation.bind(
+          probe().timeout(const Duration(seconds: 3)),
+        );
+        return true;
+      } on OpencodeHttpException {
+        return true;
+      } on FormatException {
+        return true;
+      } on ConnectionCancelled {
+        return true;
+      } catch (_) {
+        // Try next probe or fall back to SSH ping.
+      }
+    }
+    final ssh = attempt.ssh;
+    if (ssh == null) return false;
+    try {
+      await attempt.cancellation.bind(
+        ssh.probe().timeout(const Duration(seconds: 3)),
+      );
+      return true;
+    } on ConnectionCancelled {
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> resyncAll({String reason = 'manual_retry'}) async {
+    final ids = <String>{
+      ..._attempts.keys,
+      ...state.entries
+          .where((e) => e.value.status == ConnectionStatus.failed)
+          .map((e) => e.key),
+    };
+    await Future.wait([
+      for (final id in ids) resync(id, reason: reason),
     ]);
   }
 

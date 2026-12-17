@@ -25,6 +25,7 @@ String _reconnectReason(String reason) => switch (reason) {
   'replacement_ready' => 'Chuyển sang kết nối mới',
   'replacement_timeout' => 'Mất kết nối sau hạn phục hồi',
   'manual_retry' => 'Thử lại thủ công',
+  'app_resumed' => 'Mở lại ứng dụng',
   _ => 'Kết nối lại',
 };
 

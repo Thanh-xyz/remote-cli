@@ -172,6 +172,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   bool _newMessages = false;
   bool _pickingImage = false;
   bool _sendNow = false;
+  bool _resyncing = false;
   final _requestKeys = <String, GlobalKey>{};
   List<ChatMessage>? _timestampMessages;
   int? _timestampToken;
@@ -745,6 +746,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           .updateOpencode(widget.serverId);
     } catch (_) {
       // Shared connection state displays the error and final log lines.
+    }
+  }
+
+  Future<void> _resync() async {
+    if (_resyncing) return;
+    setState(() => _resyncing = true);
+    try {
+      await ref
+          .read(connectionManagerProvider.notifier)
+          .resync(widget.serverId);
+      if (!mounted) return;
+      await Future.wait([
+        _controller.refresh(),
+        ref.read(lanesControllerProvider(widget.serverId).notifier).refresh(),
+      ]);
+    } finally {
+      if (mounted) setState(() => _resyncing = false);
     }
   }
 
@@ -1436,15 +1454,36 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               ),
             ],
           ),
-          trailing: CupertinoButton(
-            padding: EdgeInsets.zero,
-            minimumSize: const Size(44, 44),
-            onPressed: () =>
-                _more(attach: canAttach && !inlineAttach ? attach : null),
-            child: const Icon(
-              Icons.more_horiz_rounded,
-              semanticLabel: 'Thêm thao tác',
-            ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Tooltip(
+                message: 'Đồng bộ',
+                child: CupertinoButton(
+                  key: const ValueKey('chat-resync'),
+                  padding: EdgeInsets.zero,
+                  minimumSize: const Size(38, 44),
+                  onPressed: _resyncing ? null : _resync,
+                  child: _resyncing
+                      ? const CupertinoActivityIndicator(radius: 9)
+                      : const Icon(
+                          Icons.sync_rounded,
+                          size: 21,
+                          semanticLabel: 'Đồng bộ',
+                        ),
+                ),
+              ),
+              CupertinoButton(
+                padding: EdgeInsets.zero,
+                minimumSize: const Size(38, 44),
+                onPressed: () =>
+                    _more(attach: canAttach && !inlineAttach ? attach : null),
+                child: const Icon(
+                  Icons.more_horiz_rounded,
+                  semanticLabel: 'Thêm thao tác',
+                ),
+              ),
+            ],
           ),
         ),
         child: SafeArea(

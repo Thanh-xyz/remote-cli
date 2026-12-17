@@ -7,7 +7,8 @@ import 'package:flutter/material.dart'
         Dismissible,
         DismissDirection,
         LinearProgressIndicator,
-        RefreshIndicator;
+        RefreshIndicator,
+        Tooltip;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -88,6 +89,24 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
   final _search = TextEditingController();
   String? _filter;
   AgentBackendId? _backendFilter;
+  bool _resyncing = false;
+
+  Future<void> _resyncAll() async {
+    if (_resyncing) return;
+    setState(() => _resyncing = true);
+    try {
+      await ref.read(connectionManagerProvider.notifier).resyncAll();
+      if (!mounted) return;
+      final connections = ref.read(connectionManagerProvider);
+      await Future.wait([
+        for (final entry in connections.entries)
+          if (entry.value.status == ConnectionStatus.ready)
+            ref.read(lanesControllerProvider(entry.key).notifier).refresh(),
+      ]);
+    } finally {
+      if (mounted) setState(() => _resyncing = false);
+    }
+  }
   String? _accountFilter;
   bool _editing = false;
   bool _showArchived = false;
@@ -321,6 +340,22 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          Tooltip(
+            message: 'Đồng bộ',
+            child: CupertinoButton(
+              key: const ValueKey('global-resync'),
+              minimumSize: const Size(44, 44),
+              padding: EdgeInsets.zero,
+              onPressed: _resyncing ? null : _resyncAll,
+              child: _resyncing
+                  ? const CupertinoActivityIndicator(radius: 9)
+                  : const Icon(
+                      Icons.sync_rounded,
+                      size: 22,
+                      semanticLabel: 'Đồng bộ',
+                    ),
+            ),
+          ),
           CupertinoButton(
             key: const ValueKey('edit-sessions'),
             padding: const EdgeInsets.symmetric(horizontal: 8),
