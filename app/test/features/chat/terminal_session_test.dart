@@ -134,6 +134,7 @@ class _MetadataBridge extends RcBridgeClient {
     required String id,
     required String text,
     required TerminalQueueMode mode,
+    String? model,
   }) async {}
 
   @override

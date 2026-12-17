@@ -782,11 +782,17 @@ class RcBridgeClient {
     required String id,
     required String text,
     required TerminalQueueMode mode,
+    String? model,
   }) async {
     await request(
       'POST',
       '${_sessionPath(sessionId)}/queue',
-      body: {'id': id, 'text': text, 'mode': mode.name},
+      body: {
+        'id': id,
+        'text': text,
+        'mode': mode.name,
+        if (model != null && model.isNotEmpty) 'model': model,
+      },
     );
   }
 

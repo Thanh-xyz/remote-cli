@@ -7653,6 +7653,8 @@ class TerminalQueue:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN mode TEXT NOT NULL DEFAULT 'idle'")
             if "interrupted" not in columns:
                 bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0")
+            if "model" not in columns:
+                bridge.db.execute("ALTER TABLE terminal_queue ADD COLUMN model TEXT")
             bridge.db.execute("UPDATE terminal_queue SET state='unknown', error=CASE WHEN text='/compact'"
                               " THEN 'compact_unconfirmed' ELSE 'inject_not_delivered' END WHERE state='sending'")
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -7785,6 +7787,10 @@ class TerminalQueue:
 
     def add(self, sid, body):
         pid, text, mode = body.get("id"), body.get("text"), body.get("mode", "idle")
+        raw_model = body.get("model")
+        model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+        if model is not None and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", model):
+            raise ApiError(400, "invalid_request", "Model trong hàng đợi không hợp lệ.")
         if (not isinstance(pid, str) or not re.fullmatch(r"[\w-]{1,80}", pid) or mode not in ("idle", "now") or
                 not isinstance(text, str) or not text.strip() or len(text.encode("utf-8", "replace")) > 32768):
             raise ApiError(400, "invalid_request", "Tin nhắn trong hàng đợi không hợp lệ.")
@@ -7808,8 +7814,8 @@ class TerminalQueue:
                                           (sid,)).fetchone()[0] >= self.LIMIT:
                     raise ApiError(409, "queue_full", "Hàng đợi đã đầy; hãy huỷ bớt tin.")
                 self.bridge.db.execute(
-                    "INSERT INTO terminal_queue (id,session,text,state,created,mode)"
-                    " VALUES (?,?,?,'queued',?,?)", (pid, sid, text, now(), mode))
+                    "INSERT INTO terminal_queue (id,session,text,state,created,mode,model)"
+                    " VALUES (?,?,?,'queued',?,?,?)", (pid, sid, text, now(), mode, model))
         if mode == "now":
             self.interrupt_queued(session, terminal)
         self.wake.set()
@@ -8021,12 +8027,12 @@ class TerminalQueue:
                 if self.bridge.closed.is_set():
                     return
                 waiting = {}
-                for seq, sid, text, mode in self.bridge.db.execute(
-                        "SELECT seq,session,text,mode FROM terminal_queue WHERE state='queued' ORDER BY seq"):
+                for seq, sid, text, mode, model in self.bridge.db.execute(
+                        "SELECT seq,session,text,mode,model FROM terminal_queue WHERE state='queued' ORDER BY seq"):
                     current = waiting.get(sid)
                     if current is None or (mode == "now" and current[2] != "now"):
-                        waiting[sid] = (seq, text, mode)
-            for sid, (seq, text, _mode) in waiting.items():
+                        waiting[sid] = (seq, text, mode, model)
+            for sid, (seq, text, _mode, model) in waiting.items():
                 try:
                     session = self.bridge.session(sid, check_recovery=False)
                     terminal = self.find(session)
@@ -8044,6 +8050,12 @@ class TerminalQueue:
                 if not self.mark(seq, "sending", expected="queued"):
                     continue  # Cancelled meanwhile.
                 try:
+                    if session.get("backend") == "antigravity" and isinstance(model, str) and model:
+                        native = self.bridge.agy.conversation(sid)
+                        current_model = (self.bridge.agy.last_transcript_model(native) if native else None) or session.get("model")
+                        if current_model != model:
+                            self.call(terminal[0], op="send", text="/model " + model)
+                            self.bridge.closed.wait(0.4)
                     reply = self.call(terminal[0], op="send", text=text)
                 except (OSError, ValueError):
                     self.mark(seq, "unknown", "inject_not_delivered")

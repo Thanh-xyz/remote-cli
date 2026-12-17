@@ -200,6 +200,45 @@ class AntigravitySyncAndModelsTest(unittest.TestCase):
         finally:
             tq.terminals, tq.call = orig_terminals, orig_call
 
+    def test_terminal_queue_deliver_switches_agy_model_before_prompt(self):
+        conv_id = str(uuid.uuid4())
+        sid = "agy:" + conv_id
+        logs = self.home / ".gemini/antigravity-cli/brain" / conv_id / ".system_generated/logs"
+        logs.mkdir(parents=True)
+        tpath = logs / "transcript.jsonl"
+        tpath.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-4-neon-medium",
+                "content": "hi",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        with self.bridge.lock, self.bridge.db:
+            self.bridge.db.execute(
+                "INSERT INTO sessions VALUES (?,?)",
+                (sid, json.dumps({"id": sid, "backend": "antigravity", "directory": str(self.work), "model": "gemini-4-neon-medium"})),
+            )
+        tq = self.bridge.terminal_queue
+        sent = []
+        orig_find, orig_call, orig_delivered = tq.find, tq.call, tq.delivered
+        tq.find = lambda s: ("/tmp/agy.sock", {"ok": True, "state": "idle", "draft": False, "session": conv_id})
+        def fake_call(sock, **kw):
+            if kw.get("op") == "send":
+                sent.append(kw.get("text"))
+            return {"ok": True}
+        tq.call = fake_call
+        tq.delivered = lambda path, offset, text, compact=False: True
+        try:
+            tq.add(sid, {"id": "msg_m1", "text": "hello new model", "mode": "idle", "model": "gemini-4-hydrogen-medium"})
+            tq.deliver()
+            self.assertEqual(sent, ["/model gemini-4-hydrogen-medium", "hello new model"])
+        finally:
+            tq.find, tq.call, tq.delivered = orig_find, orig_call, orig_delivered
+
 
 if __name__ == "__main__":
     unittest.main()

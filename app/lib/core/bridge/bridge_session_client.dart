@@ -813,11 +813,13 @@ class BridgeSessionClient extends OpencodeClient
     required String id,
     required String text,
     required TerminalQueueMode mode,
+    String? model,
   }) => bridge.enqueueTerminalQueue(
     local(sessionId),
     id: id,
     text: text,
     mode: mode,
+    model: model,
   );
 
   @override

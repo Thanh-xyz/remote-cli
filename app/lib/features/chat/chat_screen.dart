@@ -389,12 +389,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       }
       if (text.trim().isEmpty) return;
       final mode = _sendNow ? TerminalQueueMode.now : TerminalQueueMode.idle;
+      final pickedModel = ref.read(chatPreferencesProvider(_key)).model;
+      final queueModel =
+          pickedModel != null &&
+              pickedModel.providerId == widget.lane.backend.name
+          ? pickedModel.modelId
+          : null;
       if (!mounted) return;
       _text.clear();
       ref.read(chatPreferencesProvider(_key).notifier).draft('');
       final sent = await ref
           .read(terminalQueueControllerProvider(_queueKey).notifier)
-          .enqueue(text, mode: mode);
+          .enqueue(text, mode: mode, model: queueModel);
       if (!mounted) return;
       if (!sent) {
         _text.text = text;

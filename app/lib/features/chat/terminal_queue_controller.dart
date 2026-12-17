@@ -177,6 +177,7 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
   Future<bool> enqueue(
     String text, {
     TerminalQueueMode mode = TerminalQueueMode.idle,
+    String? model,
   }) async {
     final value = text.trim();
     if (value.isEmpty) return false;
@@ -207,6 +208,7 @@ class TerminalQueueController extends Notifier<TerminalQueueState> {
         id: item.id,
         text: value,
         mode: mode,
+        model: model,
       );
       _posting.remove(item.id);
       unawaited(refresh(silent: true));
