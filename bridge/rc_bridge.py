@@ -9191,6 +9191,10 @@ class TerminalQueue:
         Escape before that makes Claude put the old prompt back into the input
         box, where the next message would be appended to it.
         """
+        if session.get("backend") == "antigravity":
+            # Antigravity does not restore the previous prompt into the input
+            # box on Escape, so interrupting a busy turn is always safe.
+            return True
         try:
             path = self.transcript(session)
             with path.open("rb") as stream:
@@ -9203,7 +9207,9 @@ class TerminalQueue:
                 row = json.loads(raw)
                 kind = row.get("type")
                 if kind == "PLANNER_RESPONSE":
-                    if (isinstance(row.get("content"), str) and row["content"].strip()) or row.get("tool_calls"):
+                    if ((isinstance(row.get("content"), str) and row["content"].strip()) or
+                            (isinstance(row.get("thought"), str) and row["thought"].strip()) or
+                            row.get("tool_calls") or row.get("toolCalls")):
                         return True
                     continue
                 if kind == "USER_INPUT":
@@ -9255,7 +9261,13 @@ class TerminalQueue:
                         continue
                     self.interrupt_queued(session, terminal)
                     if terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
-                        continue
+                        if _mode == "now":
+                            self.bridge.closed.wait(0.3)
+                            terminal = self.find(session)
+                            if not terminal or terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
+                                continue
+                        else:
+                            continue
                     path = self.transcript(session)
                     if path is None:
                         continue

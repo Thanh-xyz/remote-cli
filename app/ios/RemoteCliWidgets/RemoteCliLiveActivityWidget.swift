@@ -7,9 +7,10 @@ struct RemoteCliLiveActivityWidget: Widget {
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: RemoteCliActivityAttributes.self) { context in
       LockScreenLiveStatusView(state: context.state)
+        .environment(\.colorScheme, .dark)
         .widgetURL(URL(string: context.state.primaryDeepLink))
-        .activityBackgroundTint(Color(.systemBackground).opacity(0.92))
-        .activitySystemActionForegroundColor(.primary)
+        .activityBackgroundTint(Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.95))
+        .activitySystemActionForegroundColor(.white)
     } dynamicIsland: { context in
       DynamicIsland {
         DynamicIslandExpandedRegion(.leading) {
@@ -104,24 +105,38 @@ private struct LockScreenLiveStatusView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 6) {
-        Image(systemName: "terminal.fill")
-          .font(.subheadline)
-          .foregroundStyle(.blue)
+      HStack(spacing: 8) {
+        if state.running > 0 {
+          ProgressView()
+            .progressViewStyle(.circular)
+            .tint(.cyan)
+            .scaleEffect(0.75)
+            .frame(width: 16, height: 16)
+        } else {
+          Image(systemName: "terminal.fill")
+            .font(.subheadline)
+            .foregroundStyle(.cyan)
+        }
         Text(state.headline)
           .font(.subheadline.weight(.semibold))
+          .foregroundStyle(.white)
           .lineLimit(1)
         Spacer()
       }
       if !state.lanes.isEmpty {
         VStack(alignment: .leading, spacing: 6) {
-          ForEach(state.lanes.prefix(3)) { lane in
+          ForEach(contextLanes) { lane in
             LaneRowView(lane: lane, compact: false)
           }
         }
       }
     }
     .padding(14)
+    .background(Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.95))
+  }
+
+  private var contextLanes: [RemoteCliActivityAttributes.LaneSnapshot] {
+    Array(state.lanes.prefix(3))
   }
 }
 
@@ -142,21 +157,30 @@ private struct LaneRowView: View {
 
   private var rowContent: some View {
     HStack(alignment: .center, spacing: 8) {
-      Text(phaseEmoji(lane.phase))
-        .font(compact ? .caption : .subheadline)
+      if lane.phase == "running" {
+        ProgressView()
+          .progressViewStyle(.circular)
+          .tint(.cyan)
+          .scaleEffect(compact ? 0.65 : 0.72)
+          .frame(width: 16, height: 16)
+      } else {
+        Text(phaseEmoji(lane.phase))
+          .font(compact ? .caption : .subheadline)
+      }
       VStack(alignment: .leading, spacing: 1) {
         Text(lane.title)
           .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+          .foregroundStyle(.white)
           .lineLimit(1)
         HStack(spacing: 4) {
           Text("\(lane.project) · \(lane.cli)")
             .font(.caption2)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Color.white.opacity(0.72))
             .lineLimit(1)
           if let detail = lane.detail, !detail.isEmpty {
             Text("· \(detail)")
               .font(.caption2)
-              .foregroundStyle(.secondary)
+              .foregroundStyle(Color.white.opacity(0.72))
               .lineLimit(1)
           }
         }
@@ -166,7 +190,7 @@ private struct LaneRowView: View {
         let startDate = Date(timeIntervalSince1970: started)
         Text(timerInterval: startDate...Date.distantFuture, countsDown: false)
           .font(.caption2.monospacedDigit())
-          .foregroundStyle(.secondary)
+          .foregroundStyle(Color.white.opacity(0.8))
           .multilineTextAlignment(.trailing)
           .frame(minWidth: 36, alignment: .trailing)
       }
