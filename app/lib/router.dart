@@ -8,6 +8,8 @@ import 'features/servers/connection_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/servers/provider_profiles_screen.dart';
 import 'features/onboarding/model_provider_screen.dart';
+import 'features/preview/port_preview_screen.dart';
+import 'features/preview/ports_screen.dart';
 import 'features/lanes/global_lanes_screen.dart';
 import 'features/lanes/lanes_screen.dart';
 import 'core/connection/connection_manager.dart';
@@ -121,6 +123,37 @@ final routerProvider = Provider<GoRouter>((ref) {
                         action: state.uri.queryParameters['action'],
                       ),
                     ),
+                  ),
+                  GoRoute(
+                    path: 'servers/:id/ports',
+                    parentNavigatorKey: root,
+                    pageBuilder: (context, state) => _page(
+                      state,
+                      PortsScreen(
+                        key: ValueKey('ports-${state.pathParameters['id']}'),
+                        serverId: state.pathParameters['id']!,
+                        sessionId: state.uri.queryParameters['sessionId'],
+                      ),
+                    ),
+                  ),
+                  GoRoute(
+                    path: 'servers/:id/ports/:port',
+                    parentNavigatorKey: root,
+                    pageBuilder: (context, state) {
+                      final port =
+                          int.tryParse(state.pathParameters['port'] ?? '') ?? 0;
+                      return _page(
+                        state,
+                        PortPreviewScreen(
+                          key: ValueKey(
+                            'preview-${state.pathParameters['id']}-$port',
+                          ),
+                          serverId: state.pathParameters['id']!,
+                          remotePort: port,
+                          sessionId: state.uri.queryParameters['sessionId'],
+                        ),
+                      );
+                    },
                   ),
                   GoRoute(
                     path: 'servers/:id/models',
