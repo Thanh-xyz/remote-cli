@@ -22,17 +22,16 @@ typedef AndroidNotificationUpdater =
 ///   app restart and respecting user dismissal until the next background entry.
 class LiveStatusController {
   LiveStatusController({
-    required LiveActivityChannel channel,
+    required this.channel,
     this.androidUpdater,
     LiveStatusClock? clock,
     this.minUpdateInterval = const Duration(seconds: 5),
     this.idleEndDelay = const Duration(minutes: 5),
     this.staleOffset = const Duration(minutes: 2),
     this.finishedDismissAfterSeconds = 15 * 60,
-  }) : _channel = channel,
-       _clock = clock ?? DateTime.now;
+  }) : _clock = clock ?? DateTime.now;
 
-  final LiveActivityChannel _channel;
+  final LiveActivityChannel channel;
   final AndroidNotificationUpdater? androidUpdater;
   final LiveStatusClock _clock;
   final Duration minUpdateInterval;
@@ -67,7 +66,7 @@ class LiveStatusController {
 
   /// Reconciles any pre-existing Activity left running across app restarts.
   Future<void> reconcileOnLaunch() => _enqueue(() async {
-    final existing = await _channel.current();
+    final existing = await channel.current();
     if (existing == null) return;
     _activeId = existing;
     if (_mode == LiveActivityMode.off) {
@@ -172,7 +171,7 @@ class LiveStatusController {
   }) async {
     if (_activeId == null) {
       // Check if an existing Activity already exists before starting a new one.
-      final existing = await _channel.current();
+      final existing = await channel.current();
       if (existing != null) {
         _activeId = existing;
       }
@@ -183,7 +182,7 @@ class LiveStatusController {
         staleAt: now.add(staleOffset),
         alert: urgent,
       );
-      final started = await _channel.start(payload);
+      final started = await channel.start(payload);
       if (started != null) {
         _activeId = started;
         _lastSent = summary;
@@ -235,7 +234,7 @@ class LiveStatusController {
       staleAt: now.add(staleOffset),
       alert: alert,
     );
-    final ok = await _channel.update(id, payload);
+    final ok = await channel.update(id, payload);
     if (!ok) {
       // User swiped away or system terminated the Live Activity.
       _activeId = null;
@@ -284,7 +283,7 @@ class LiveStatusController {
       headlineOverride: headlineOverride,
       dismissAfterSeconds: finishedDismissAfterSeconds,
     );
-    await _channel.end(id, payload);
+    await channel.end(id, payload);
     _lastSent = null;
     _lastSentAt = null;
   }

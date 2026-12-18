@@ -210,7 +210,11 @@ class LiveStatusSummary {
         if (phase == null) continue;
 
         final project = _truncate(
-          projectLabel(lane.directory, projectRoot: lane.projectRoot),
+          sessionProjectLabel(
+            lane.projectRoot?.trim().isNotEmpty == true
+                ? lane.projectRoot!
+                : lane.directory,
+          ),
           maxLiveTitleLength,
         );
         final rawTitle = lane.title.trim().isEmpty ? project : lane.title;
@@ -224,7 +228,7 @@ class LiveStatusSummary {
           rawDetail = lane.activity;
         } else {
           final activeTodo = lane.todos
-              .where((t) => t.status == OpencodeTodoStatus.inProgress)
+              .where((t) => t.status == TodoStatus.inProgress)
               .firstOrNull;
           if (activeTodo != null && activeTodo.content.trim().isNotEmpty) {
             rawDetail = activeTodo.content;
@@ -285,7 +289,7 @@ class LiveStatusSummary {
     'lanes': [for (final lane in lanes) lane.toJson()],
     'staleDateEpochSeconds': staleAt.millisecondsSinceEpoch / 1000.0,
     'alert': alert,
-    if (dismissAfterSeconds != null) 'dismissAfterSeconds': dismissAfterSeconds,
+    'dismissAfterSeconds': ?dismissAfterSeconds,
   };
 
   @override

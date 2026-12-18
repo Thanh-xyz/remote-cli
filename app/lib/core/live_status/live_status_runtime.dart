@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/widgets.dart' hide ConnectionState;
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../features/lanes/lane_state.dart';
@@ -73,7 +73,7 @@ final liveStatusRuntimeProvider = Provider<void>((ref) {
     unawaited(controller.onSummaryChanged(summary));
   }
 
-  void syncSubscriptions(Map<String, ConnectionState> connections) {
+  void syncSubscriptions(Map<String, ServerConnection> connections) {
     for (final removed in laneSubs.keys.toList()) {
       if (!connections.containsKey(removed)) {
         laneSubs.remove(removed)?.close();
@@ -91,7 +91,7 @@ final liveStatusRuntimeProvider = Provider<void>((ref) {
     recompute();
   }
 
-  ref.listen<Map<String, ConnectionState>>(
+  ref.listen<Map<String, ServerConnection>>(
     connectionManagerProvider,
     (_, next) => syncSubscriptions(next),
     fireImmediately: true,
