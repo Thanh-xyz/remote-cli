@@ -585,6 +585,8 @@ class _ShellParser:
         self.source, self.depth, self.index = source, depth, index
         self._end = None
         self._documents = []
+        self.parsed_commands = []
+        self.nested_commands = []
 
     @property
     def ended(self):
@@ -602,6 +604,7 @@ class _ShellParser:
             self.invalid()
         self._end = end
         commands = self._list(end=end, allow_empty=True)
+        self.parsed_commands = commands
         if end is not None:
             if self.ended or self.char != end:
                 self.invalid()
@@ -896,6 +899,8 @@ class _ShellParser:
         nested = _ShellParser(self.source, self.depth + 1,
                               self.index + (1 if backtick else 2))
         result = nested.parse(end="`" if backtick else ")")
+        self.nested_commands.extend(nested.parsed_commands)
+        self.nested_commands.extend(nested.nested_commands)
         self.index = nested.index
         return result
 
@@ -1037,6 +1042,686 @@ def permission_only_merge(tool, tool_input):
     if not commands and tool not in _TOOL_MERGE_LABELS:
         return False
     return all(only_merge_command(command) for command in commands)
+
+
+# ---------------------------------------------------------------------------
+# Task 168: Permission Rules (allow / always-ask) — linear matcher, no ReDoS
+# ---------------------------------------------------------------------------
+
+RULE_KINDS = ("allow", "ask")
+RULE_TARGETS = ("command", "path", "tool")
+RULE_SCOPES = ("server", "project")
+
+BUILTIN_RULE_PRESETS = {
+    "readonly": {
+        "id": "readonly",
+        "name": "Lệnh chỉ đọc",
+        "kind": "allow",
+        "rules": [
+            {"kind": "allow", "target": "command", "pattern": "ls"},
+            {"kind": "allow", "target": "command", "pattern": "cat"},
+            {"kind": "allow", "target": "command", "pattern": "head"},
+            {"kind": "allow", "target": "command", "pattern": "tail"},
+            {"kind": "allow", "target": "command", "pattern": "wc"},
+            {"kind": "allow", "target": "command", "pattern": "grep"},
+            {"kind": "allow", "target": "command", "pattern": "rg"},
+            {"kind": "allow", "target": "command", "pattern": "find"},
+            {"kind": "allow", "target": "command", "pattern": "git status"},
+            {"kind": "allow", "target": "command", "pattern": "git diff"},
+            {"kind": "allow", "target": "command", "pattern": "git log"},
+            {"kind": "allow", "target": "command", "pattern": "git show"},
+            {"kind": "allow", "target": "command", "pattern": "git branch"},
+        ],
+    },
+    "build_test": {
+        "id": "build_test",
+        "name": "Build và test",
+        "kind": "allow",
+        "rules": [
+            {"kind": "allow", "target": "command", "pattern": "npm test"},
+            {"kind": "allow", "target": "command", "pattern": "npm run lint"},
+            {"kind": "allow", "target": "command", "pattern": "npm run build"},
+            {"kind": "allow", "target": "command", "pattern": "pnpm test"},
+            {"kind": "allow", "target": "command", "pattern": "pnpm lint"},
+            {"kind": "allow", "target": "command", "pattern": "pnpm build"},
+            {"kind": "allow", "target": "command", "pattern": "pnpm run lint"},
+            {"kind": "allow", "target": "command", "pattern": "pnpm run build"},
+            {"kind": "allow", "target": "command", "pattern": "yarn test"},
+            {"kind": "allow", "target": "command", "pattern": "yarn lint"},
+            {"kind": "allow", "target": "command", "pattern": "yarn build"},
+            {"kind": "allow", "target": "command", "pattern": "yarn run lint"},
+            {"kind": "allow", "target": "command", "pattern": "yarn run build"},
+            {"kind": "allow", "target": "command", "pattern": "flutter analyze"},
+            {"kind": "allow", "target": "command", "pattern": "flutter test"},
+            {"kind": "allow", "target": "command", "pattern": "pytest"},
+            {"kind": "allow", "target": "command", "pattern": "cargo test"},
+            {"kind": "allow", "target": "command", "pattern": "go test"},
+        ],
+    },
+    "dangerous": {
+        "id": "dangerous",
+        "name": "Lệnh nguy hiểm (Luôn hỏi)",
+        "kind": "ask",
+        "rules": [
+            {"kind": "ask", "target": "command", "pattern": "rm -rf"},
+            {"kind": "ask", "target": "command", "pattern": "git push --force"},
+            {"kind": "ask", "target": "command", "pattern": "git push -f"},
+            {"kind": "ask", "target": "command", "pattern": "git push --force-with-lease"},
+            {"kind": "ask", "target": "command", "pattern": "git reset --hard"},
+            {"kind": "ask", "target": "command", "pattern": "git clean -fd"},
+            {"kind": "ask", "target": "command", "pattern": "sudo"},
+            {"kind": "ask", "target": "command", "pattern": "chmod -R"},
+            {"kind": "ask", "target": "command", "pattern": "curl * | sh"},
+            {"kind": "ask", "target": "command", "pattern": "dd"},
+            {"kind": "ask", "target": "command", "pattern": "mkfs*"},
+            {"kind": "ask", "target": "command", "pattern": "psql * DROP TABLE"},
+            {"kind": "ask", "target": "command", "pattern": "psql * DROP DATABASE"},
+            {"kind": "ask", "target": "command", "pattern": "mysql * DROP TABLE"},
+            {"kind": "ask", "target": "command", "pattern": "mysql * DROP DATABASE"},
+            {"kind": "ask", "target": "path", "pattern": "**/.env*"},
+            {"kind": "ask", "target": "path", "pattern": "~/.ssh/**"},
+        ],
+    },
+}
+
+_FILE_PATH_KEYS = (
+    "file_path", "filePath", "path", "target_file", "TargetFile",
+    "AbsolutePath", "absolute_path", "filename", "file",
+)
+_FILE_WRITE_TOOLS = frozenset({
+    "write", "edit", "multiedit", "multi_edit", "notebookedit", "notebook_edit",
+    "write_to_file", "replace_file_content", "multi_replace_file_content",
+    "create_file", "delete_file", "patch", "apply_patch", "file_write", "file_edit",
+    "str_replace_editor", "edit_file", "write_file",
+})
+_FILE_READ_TOOLS = frozenset({
+    "read", "read_file", "view_file", "view_file_outline", "view_code_item",
+    "cat", "open_file", "list_dir", "find_by_name", "grep_search", "glob",
+})
+_ALLOW_WRAPPERS = frozenset({"sudo", "env", "command", "nice", "time", "nohup", "!"})
+
+
+def _wildcard_match(text, pattern):
+    """Linear-time two-pointer wildcard matcher supporting `*` without regex/ReDoS."""
+    ti = pi = 0
+    star_pi = -1
+    star_ti = 0
+    tn, pn = len(text), len(pattern)
+    while ti < tn:
+        if pi < pn and pattern[pi] == text[ti]:
+            ti += 1
+            pi += 1
+        elif pi < pn and pattern[pi] == "*":
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        else:
+            return False
+    while pi < pn and pattern[pi] == "*":
+        pi += 1
+    return pi == pn
+
+
+def _strip_allow_wrappers(words):
+    """Strips env/sudo/command/nice/time wrappers and leading VAR=val for allow matching."""
+    idx = 0
+    n = len(words)
+    while idx < n:
+        w = words[idx]
+        if "=" in w and not w.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+            idx += 1
+            continue
+        base = w.split("/")[-1].lower()
+        if base == "env":
+            idx += 1
+            while idx < n and (words[idx].startswith("-") or ("=" in words[idx] and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[idx]))):
+                if words[idx] in ("-u", "--unset", "-C", "--chdir") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "sudo":
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                if words[idx] in ("-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "nice":
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                if words[idx] in ("-n", "--adjustment") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base in ("command", "time", "nohup", "!"):
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    return words[idx:]
+
+
+def _strip_non_sudo_wrappers(words):
+    """Strips env/command/nice/time and VAR=val while keeping `sudo` for ask matching."""
+    idx = 0
+    n = len(words)
+    while idx < n:
+        w = words[idx]
+        if "=" in w and not w.startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+            idx += 1
+            continue
+        base = w.split("/")[-1].lower()
+        if base == "env":
+            idx += 1
+            while idx < n and (words[idx].startswith("-") or ("=" in words[idx] and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[idx]))):
+                if words[idx] in ("-u", "--unset", "-C", "--chdir") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "nice":
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                if words[idx] in ("-n", "--adjustment") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base in ("command", "time", "nohup", "!"):
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    return words[idx:]
+
+
+def _collect_shell_entries(command, depth, out, parse_state):
+    for child in command.children:
+        _collect_shell_entries(child, depth, out, parse_state)
+    raw_words = [w.text for w in command.words]
+    if not raw_words:
+        return
+    has_dynamic_cmd = False
+    allow_words = _strip_allow_wrappers(raw_words)
+    ask_words = _strip_non_sudo_wrappers(raw_words)
+    if not allow_words:
+        return
+    # Check if executable word itself is dynamic (e.g. $CMD foo)
+    cmd_offset = len(raw_words) - len(allow_words)
+    if cmd_offset < len(command.words) and command.words[cmd_offset].dynamic:
+        has_dynamic_cmd = True
+        parse_state["ok"] = False
+    exe = allow_words[0].split("/")[-1].lower()
+    if exe in ("eval", "source", "."):
+        parse_state["ok"] = False
+    # Handle `bash -c "..."` / `sh -c "..."`
+    if exe in _SHELLS and depth < 4:
+        opt_idx = -1
+        for i in range(1, len(allow_words)):
+            if re.match(r"^-[a-z]*c[a-z]*$", allow_words[i]):
+                opt_idx = i
+                break
+        if opt_idx >= 0 and opt_idx + 1 < len(allow_words):
+            script_word_idx = cmd_offset + opt_idx + 1
+            if script_word_idx < len(command.words) and command.words[script_word_idx].dynamic:
+                parse_state["ok"] = False
+            else:
+                nested_entries, nested_ok = extract_shell_commands(allow_words[opt_idx + 1], depth + 1)
+                if not nested_ok:
+                    parse_state["ok"] = False
+                out.extend(nested_entries)
+        elif opt_idx >= 0:
+            parse_state["ok"] = False
+    piped_from_exe = None
+    if command.piped_from is not None:
+        pf_words = _strip_allow_wrappers([w.text for w in command.piped_from.words])
+        if pf_words:
+            piped_from_exe = pf_words[0].split("/")[-1].lower()
+    out.append({
+        "raw_words": ask_words,
+        "allow_words": allow_words,
+        "exe": exe,
+        "piped_from_exe": piped_from_exe,
+        "dynamic_cmd": has_dynamic_cmd,
+    })
+
+
+def extract_shell_commands(source, depth=0):
+    """Uses the bounded `_ShellParser` to extract all subcommands without execution."""
+    if not isinstance(source, str) or not source.strip():
+        return [], False
+    if depth > 4:
+        return [], False
+    try:
+        parser = _ShellParser(source, depth)
+        parser.parse()
+    except (ValueError, IndexError):
+        return [], False
+    entries = []
+    parse_state = {"ok": True}
+    for cmd in parser.parsed_commands:
+        _collect_shell_entries(cmd, depth, entries, parse_state)
+    for cmd in parser.nested_commands:
+        _collect_shell_entries(cmd, depth + 1, entries, parse_state)
+    return entries, parse_state["ok"]
+
+
+def _word_prefix_matches(cmd_words, pattern_words):
+    """Matches command words against a word-prefix pattern with optional `*` wildcards."""
+    if not cmd_words or not pattern_words or len(cmd_words) < len(pattern_words):
+        return False
+    for i, pat in enumerate(pattern_words):
+        word = cmd_words[i]
+        if i == 0:
+            word = word.split("/")[-1].lower()
+            pat = pat.lower()
+        if not _wildcard_match(word, pat):
+            return False
+    return True
+
+
+def _has_short_flags(words, required_chars):
+    found = set()
+    for w in words[1:]:
+        if w == "--":
+            break
+        if w.startswith("-") and not w.startswith("--") and len(w) > 1:
+            found.update(w[1:])
+    return required_chars.issubset(found)
+
+
+def _command_entry_matches_rule(entry, rule, all_entries=None):
+    pattern = rule["pattern"].strip()
+    if not pattern:
+        return False
+    kind = rule["kind"]
+    words = entry["raw_words"] if kind == "ask" else entry["allow_words"]
+    if not words:
+        return False
+    exe = words[0].split("/")[-1].lower()
+    allow_exe = entry["exe"]
+
+    # Pipe pattern like `curl * | sh`
+    if "|" in pattern:
+        parts = [p.strip() for p in pattern.split("|") if p.strip()]
+        if len(parts) == 2 and entry.get("piped_from_exe"):
+            left_pat = parts[0].split()
+            right_pat = parts[1].split()
+            right_ok = _wildcard_match(allow_exe, right_pat[0].lower()) or (
+                right_pat[0].lower() == "sh" and allow_exe in ("sh", "bash", "zsh", "dash")
+            )
+            left_ok = _wildcard_match(entry["piped_from_exe"], left_pat[0].lower())
+            return left_ok and right_ok
+        return False
+
+    pat_words = pattern.split()
+    pat_exe = pat_words[0].lower()
+
+    # Special safety exclusions for built-in readonly presets (`find`, `git branch`)
+    if kind == "allow":
+        if pat_words == ["find"] and allow_exe == "find":
+            lowered_args = {w.lower() for w in words[1:]}
+            if lowered_args & {"-delete", "-exec", "-execdir", "-ok", "-okdir"}:
+                return False
+            return True
+        if pat_words == ["git", "branch"] and allow_exe == "git":
+            if len(words) >= 2 and words[1] == "branch":
+                for arg in words[2:]:
+                    if arg in ("-D", "--delete", "-d") or (arg.startswith("-") and not arg.startswith("--") and "D" in arg[1:]):
+                        return False
+                return True
+            return False
+
+    # Special flag-order-agnostic matching for `ask` rules on rm, git push, git reset, git clean, chmod, SQL DROP
+    if kind == "ask":
+        # Check both raw words (with sudo) and stripped words (after sudo) for ask rules
+        word_sets = [words]
+        if entry["allow_words"] is not words:
+            word_sets.append(entry["allow_words"])
+        for wset in word_sets:
+            if not wset:
+                continue
+            w_exe = wset[0].split("/")[-1].lower()
+            if pat_words == ["sudo"] and w_exe == "sudo":
+                return True
+            if pat_words == ["rm", "-rf"] and w_exe == "rm":
+                has_r = _has_short_flags(wset, {"r"}) or _has_short_flags(wset, {"R"}) or "--recursive" in wset[1:]
+                has_f = _has_short_flags(wset, {"f"}) or "--force" in wset[1:]
+                if has_r and has_f:
+                    return True
+            if len(pat_words) == 3 and pat_words[:2] == ["git", "push"] and w_exe == "git":
+                sub = _subcommand(wset[1:], {"-C", "-c", "--git-dir", "--work-tree"})
+                if sub is not None and wset[1 + sub] == "push":
+                    flag = pat_words[2]
+                    rest = wset[2 + sub:]
+                    if flag == "-f" and (_has_short_flags(["push"] + rest, {"f"}) or "-f" in rest):
+                        return True
+                    if flag in ("--force", "--force-with-lease") and flag in rest:
+                        return True
+            if pat_words == ["git", "reset", "--hard"] and w_exe == "git":
+                sub = _subcommand(wset[1:], {"-C", "-c", "--git-dir", "--work-tree"})
+                if sub is not None and wset[1 + sub] == "reset" and "--hard" in wset[2 + sub:]:
+                    return True
+            if pat_words == ["git", "clean", "-fd"] and w_exe == "git":
+                sub = _subcommand(wset[1:], {"-C", "-c", "--git-dir", "--work-tree"})
+                if sub is not None and wset[1 + sub] == "clean":
+                    rest = ["clean"] + wset[2 + sub:]
+                    has_f = _has_short_flags(rest, {"f"}) or "--force" in rest[1:]
+                    has_d = _has_short_flags(rest, {"d"})
+                    if has_f and has_d:
+                        return True
+            if pat_words == ["chmod", "-R"] and w_exe == "chmod":
+                if _has_short_flags(wset, {"R"}) or "--recursive" in wset[1:]:
+                    return True
+            if pat_exe in ("psql", "mysql") and w_exe == pat_exe and len(pat_words) >= 3 and pat_words[1] == "*":
+                target_phrase = " ".join(pat_words[2:]).lower()
+                joined = " ".join(wset[1:]).lower()
+                if target_phrase in joined:
+                    return True
+            if _word_prefix_matches(wset, pat_words):
+                return True
+        return False
+
+    return _word_prefix_matches(words, pat_words)
+
+
+def _raw_command_matches_ask(source, pattern):
+    """Fallback word-boundary prefix check on raw shell text for unparsed commands (ask only)."""
+    if not isinstance(source, str) or not pattern:
+        return False
+    # Avoid regex on user input: scan tokens split on shell separators.
+    if "|" in pattern:
+        parts = [p.strip().lower() for p in pattern.split("|") if p.strip()]
+        if len(parts) == 2:
+            left_first = parts[0].split()[0]
+            right_first = parts[1].split()[0]
+            lower = source.lower()
+            li = lower.find(left_first)
+            if li >= 0:
+                pi = lower.find("|", li + len(left_first))
+                if pi >= 0 and right_first in lower[pi + 1:]:
+                    return True
+        return False
+    pat_words = pattern.split()
+    if not pat_words:
+        return False
+    # Tokenize by whitespace and common shell punctuation without regex backtracking
+    cleaned = source
+    for ch in (";", "&", "|", "(", ")", "`", "\n", "\t", '"', "'"):
+        cleaned = cleaned.replace(ch, " ")
+    tokens = [t for t in cleaned.split(" ") if t]
+    plen = len(pat_words)
+    for i in range(0, len(tokens) - plen + 1):
+        if _word_prefix_matches(tokens[i:i + plen], pat_words):
+            return True
+    return False
+
+
+def _normalize_fs_path(raw_path, base_dir=None):
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    expanded = os.path.expanduser(raw_path.strip())
+    if not os.path.isabs(expanded):
+        if not base_dir:
+            return None
+        expanded = os.path.join(base_dir, expanded)
+    try:
+        return os.path.realpath(expanded)
+    except OSError:
+        return os.path.normpath(expanded)
+
+
+def _path_is_within(path, root):
+    if not path or not root:
+        return False
+    norm_root = os.path.realpath(root) if os.path.isabs(root) else os.path.normpath(root)
+    norm_path = os.path.realpath(path) if os.path.isabs(path) else os.path.normpath(path)
+    return norm_path == norm_root or norm_path.startswith(norm_root.rstrip("/") + "/")
+
+
+def _path_matches_glob(norm_path, raw_pattern, session_dir=None, kind="allow"):
+    pattern = raw_pattern.strip()
+    if not pattern or not norm_path:
+        return False
+    if pattern.startswith("<project>"):
+        if not session_dir:
+            return False
+        norm_proj = os.path.realpath(session_dir)
+        if kind == "allow" and not _path_is_within(norm_path, norm_proj):
+            return False
+        pattern = norm_proj.rstrip("/") + pattern[len("<project>"):]
+    elif pattern.startswith("~/") or pattern == "~":
+        pattern = os.path.expanduser(pattern)
+    # Collapse `/**/` and leading `**/` into linear `*` matching on normalized POSIX paths
+    posix_path = norm_path.replace("\\", "/")
+    posix_pat = pattern.replace("\\", "/")
+    if posix_pat.startswith("**/"):
+        tail = posix_pat[3:]
+        # Match either at any directory level or basename
+        if _wildcard_match(posix_path, "*/" + tail) or _wildcard_match(os.path.basename(posix_path), tail):
+            return True
+        return False
+    if posix_pat.endswith("/**"):
+        prefix = posix_pat[:-3].rstrip("/")
+        return posix_path == prefix or posix_path.startswith(prefix + "/")
+    collapsed = posix_pat.replace("/**/", "/*")
+    return _wildcard_match(posix_path, collapsed)
+
+
+def _extract_request_paths(tool, tool_input):
+    sources = [tool_input]
+    nested = tool_input.get("input") if isinstance(tool_input, dict) else None
+    if isinstance(nested, dict):
+        sources.append(nested)
+    paths = []
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in _FILE_PATH_KEYS:
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                paths.append(value.strip())
+        files = source.get("files") or source.get("paths")
+        if isinstance(files, list):
+            for item in files:
+                if isinstance(item, str) and item.strip():
+                    paths.append(item.strip())
+    return list(dict.fromkeys(paths))
+
+
+def _rule_applies_to_session(rule, session_dir):
+    if not rule.get("enabled"):
+        return False
+    if rule.get("scope") == "project":
+        rule_dir = rule.get("directory")
+        if not rule_dir or not session_dir:
+            return False
+        return _path_is_within(session_dir, rule_dir)
+    return True
+
+
+def _match_rules_for_request(rules, *, kind, session_dir, tool, tool_input, commands, parsed_entries, parse_ok, paths):
+    """Returns the first matching rule of `kind` (`allow` or `ask`), or None."""
+    active = [r for r in rules if r.get("kind") == kind and _rule_applies_to_session(r, session_dir)]
+    if not active:
+        return None
+    tool_lower = (tool or "").strip().lower()
+
+    # 1. Tool-target rules
+    for rule in active:
+        if rule["target"] == "tool":
+            if tool_lower and _wildcard_match(tool_lower, rule["pattern"].strip().lower()):
+                return rule
+
+    # 2. Path-target rules
+    if paths:
+        norm_paths = [p for p in (_normalize_fs_path(raw, session_dir) for raw in paths) if p]
+        path_rules = [r for r in active if r["target"] == "path"]
+        if norm_paths and path_rules:
+            if kind == "ask":
+                for p in norm_paths:
+                    for rule in path_rules:
+                        if _path_matches_glob(p, rule["pattern"], session_dir=session_dir, kind="ask"):
+                            return rule
+            else:
+                # For allow: every path in the request must match at least one allow path rule
+                first_match = None
+                all_matched = True
+                for p in norm_paths:
+                    matched = next(
+                        (r for r in path_rules if _path_matches_glob(p, r["pattern"], session_dir=session_dir, kind="allow")),
+                        None,
+                    )
+                    if matched is None:
+                        all_matched = False
+                        break
+                    if first_match is None:
+                        first_match = matched
+                if all_matched and first_match is not None:
+                    return first_match
+
+    # 3. Command-target rules
+    cmd_rules = [r for r in active if r["target"] == "command"]
+    if commands and cmd_rules:
+        if kind == "ask":
+            for entry in parsed_entries:
+                for rule in cmd_rules:
+                    if _command_entry_matches_rule(entry, rule, all_entries=parsed_entries):
+                        return rule
+            if not parse_ok or not parsed_entries:
+                for raw_cmd in commands:
+                    for rule in cmd_rules:
+                        if _raw_command_matches_ask(raw_cmd, rule["pattern"]):
+                            return rule
+        else:
+            # Allow ONLY when shell parsing succeeded and EVERY subcommand matches an allow rule
+            if parse_ok and parsed_entries:
+                first_match = None
+                all_matched = True
+                for entry in parsed_entries:
+                    matched = next(
+                        (r for r in cmd_rules if _command_entry_matches_rule(entry, r, all_entries=parsed_entries)),
+                        None,
+                    )
+                    if matched is None:
+                        all_matched = False
+                        break
+                    if first_match is None:
+                        first_match = matched
+                if all_matched and first_match is not None:
+                    return first_match
+
+    return None
+
+
+def evaluate_permission_rules(
+    rules,
+    *,
+    session_dir,
+    tool,
+    tool_input,
+    auto_access,
+    auto_merge,
+):
+    """Evaluates Task 152 + Task 168 decision order.
+
+    Returns dict: {"decision": "once"|"ask", "reason": str|None, "matchedRule": dict|None}.
+    """
+    values = tool_input if isinstance(tool_input, dict) else {}
+    # 1. Agent questions, CLI deny rules, credentials
+    manual = permission_manual_reason(tool, values)
+    if manual:
+        return {"decision": "ask", "reason": manual, "matchedRule": None}
+    replies = values.get("supportedReplies")
+    if isinstance(replies, list) and "once" not in replies:
+        return {
+            "decision": "ask",
+            "reason": "CLI không cung cấp lựa chọn duyệt một lần",
+            "matchedRule": None,
+        }
+
+    commands = _request_commands(tool, values)
+    paths = _extract_request_paths(tool, values)
+    parsed_entries = []
+    parse_ok = True
+    if commands:
+        for cmd in commands:
+            entries, ok = extract_shell_commands(cmd)
+            parsed_entries.extend(entries)
+            if not ok:
+                parse_ok = False
+
+    # 2. Always-ask rules (checked even when Auto access or Auto merge is ON)
+    if rules:
+        ask_rule = _match_rules_for_request(
+            rules,
+            kind="ask",
+            session_dir=session_dir,
+            tool=tool,
+            tool_input=values,
+            commands=commands,
+            parsed_entries=parsed_entries,
+            parse_ok=parse_ok,
+            paths=paths,
+        )
+        if ask_rule is not None:
+            return {
+                "decision": "ask",
+                "reason": "khớp luật Luôn hỏi: " + ask_rule["pattern"],
+                "matchedRule": ask_rule,
+            }
+
+    # 3. Merge requests follow Task 152 (allow rules NEVER approve merge)
+    if permission_merge_label(tool, values) is not None:
+        if not auto_merge:
+            return {
+                "decision": "ask",
+                "reason": "lệnh merge — Auto merge đang tắt",
+                "matchedRule": None,
+            }
+        if not auto_access and not permission_only_merge(tool, values):
+            return {
+                "decision": "ask",
+                "reason": "lệnh có cả truy cập và merge — Auto access đang tắt",
+                "matchedRule": None,
+            }
+        return {"decision": "once", "reason": None, "matchedRule": None}
+
+    # 4. Auto access enabled
+    if auto_access:
+        return {"decision": "once", "reason": None, "matchedRule": None}
+
+    # 5. Allow rules (when Auto access is OFF)
+    if rules:
+        allow_rule = _match_rules_for_request(
+            rules,
+            kind="allow",
+            session_dir=session_dir,
+            tool=tool,
+            tool_input=values,
+            commands=commands,
+            parsed_entries=parsed_entries,
+            parse_ok=parse_ok,
+            paths=paths,
+        )
+        if allow_rule is not None:
+            return {"decision": "once", "reason": None, "matchedRule": allow_rule}
+
+    # 6. Default: ask
+    return {
+        "decision": "ask",
+        "reason": "yêu cầu truy cập — Auto access đang tắt cho session này",
+        "matchedRule": None,
+    }
 
 
 def permission_is_question(tool, tool_input):
@@ -10359,6 +11044,17 @@ class Bridge:
                 CREATE TABLE IF NOT EXISTS session_flags (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS session_automation (
                     id TEXT PRIMARY KEY, auto_access INTEGER, auto_merge INTEGER);
+                CREATE TABLE IF NOT EXISTS automation_rules (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    pattern TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    directory TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    preset TEXT,
+                    created_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS opencode_automation_sent (
                     session TEXT, request TEXT, PRIMARY KEY(session,request));
                 CREATE TABLE IF NOT EXISTS opencode_automation_completed (
@@ -14450,6 +15146,7 @@ class Bridge:
                       "scriptSha256": SCRIPT_SHA256,
                       "managedBridge": MANAGED_BRIDGE,
                       "opencodePermissionAutomation": hasattr(self, "opencode_permissions"),
+                      "automationRules": True,
                       "displaySessionTree": True,
                       "forceCloseTree": True,
                       "guardedUpgrade": True,
@@ -14459,7 +15156,7 @@ class Bridge:
             for item in result["backends"]:
                 item.setdefault("capabilities", {}).update(
                     archive=True, complete=True, forceArchive=True, sessionTree=True,
-                    permissionAutomation=True)
+                    permissionAutomation=True, automationRules=True)
             backend["capabilities"]["terminalQueue"] = True
             backend["capabilities"]["bgAttach"] = True
             backend["capabilities"]["sessionTree"] = True
@@ -18119,23 +18816,322 @@ class Bridge:
                 "autoAccessInheritedFrom": access_source if access_source and access_source != key else None,
                 "autoMergeInheritedFrom": merge_source if merge_source and merge_source != key else None}
 
-    def automation_reason(self, sid, backend, tool, tool_input):
-        values = tool_input if isinstance(tool_input, dict) else {}
-        reason = permission_manual_reason(tool, values)
-        if reason:
-            return reason
-        replies = values.get("supportedReplies")
-        if isinstance(replies, list) and "once" not in replies:
-            return "CLI không cung cấp lựa chọn duyệt một lần"
+    def _load_automation_rules(self):
+        with self.lock:
+            try:
+                rows = self.db.execute(
+                    "SELECT id,kind,target,pattern,scope,directory,enabled,preset,created_at "
+                    "FROM automation_rules ORDER BY created_at ASC, id ASC"
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [
+            {
+                "id": row[0],
+                "kind": row[1],
+                "target": row[2],
+                "pattern": row[3],
+                "scope": row[4],
+                **({"directory": row[5]} if row[5] else {}),
+                "enabled": bool(row[6]),
+                **({"preset": row[7]} if row[7] else {}),
+                "createdAt": row[8],
+            }
+            for row in rows
+        ]
+
+    def _preset_summaries(self, rules):
+        summaries = []
+        for pid, spec in BUILTIN_RULE_PRESETS.items():
+            matched = [r for r in rules if r.get("preset") == pid]
+            enabled_count = sum(1 for r in matched if r.get("enabled"))
+            summaries.append({
+                "id": pid,
+                "name": spec["name"],
+                "kind": spec["kind"],
+                "count": len(spec["rules"]),
+                "enabledCount": enabled_count,
+                "enabled": enabled_count > 0,
+            })
+        return summaries
+
+    def _validate_rule_fields(self, body, *, partial=False):
+        if not isinstance(body, dict):
+            raise ApiError(400, "invalid_rule", "Luật duyệt quyền không hợp lệ.")
+        out = {}
+        if "kind" in body or not partial:
+            kind = body.get("kind")
+            if kind not in RULE_KINDS:
+                raise ApiError(400, "invalid_rule", "Loại luật phải là allow hoặc ask.")
+            out["kind"] = kind
+        if "target" in body or not partial:
+            target = body.get("target")
+            if target not in RULE_TARGETS:
+                raise ApiError(400, "invalid_rule", "Đối tượng luật phải là command, path hoặc tool.")
+            out["target"] = target
+        if "pattern" in body or not partial:
+            pattern = body.get("pattern")
+            if not isinstance(pattern, str) or not pattern.strip() or len(pattern.strip()) > 500:
+                raise ApiError(400, "invalid_rule", "Mẫu luật không hợp lệ.")
+            out["pattern"] = pattern.strip()
+        if "scope" in body or not partial:
+            scope = body.get("scope", "server")
+            if scope not in RULE_SCOPES:
+                raise ApiError(400, "invalid_rule", "Phạm vi luật phải là server hoặc project.")
+            out["scope"] = scope
+        if "directory" in body or out.get("scope") == "project":
+            directory = body.get("directory")
+            if out.get("scope") == "project":
+                if not isinstance(directory, str) or not directory.strip() or not os.path.isabs(directory.strip()):
+                    raise ApiError(400, "invalid_rule", "Phạm vi project cần đường dẫn thư mục tuyệt đối.")
+                out["directory"] = os.path.normpath(directory.strip())
+            elif "directory" in body:
+                out["directory"] = os.path.normpath(directory.strip()) if isinstance(directory, str) and directory.strip() else None
+        if "enabled" in body or not partial:
+            enabled = body.get("enabled", True)
+            if type(enabled) is not bool:
+                raise ApiError(400, "invalid_rule", "Trạng thái bật/tắt không hợp lệ.")
+            out["enabled"] = enabled
+        if "preset" in body:
+            preset = body.get("preset")
+            if preset is not None and not isinstance(preset, str):
+                raise ApiError(400, "invalid_rule", "Tên bộ mẫu không hợp lệ.")
+            out["preset"] = preset
+        return out
+
+    def list_automation_rules(self):
+        with self.lock:
+            self.check_open()
+            rules = self._load_automation_rules()
+        return {"rules": rules, "presets": self._preset_summaries(rules)}
+
+    def create_automation_rule(self, body):
+        fields = self._validate_rule_fields(body, partial=False)
+        rule_id = "rule:" + uuid.uuid4().hex[:12]
+        created_at = now()
+        directory = fields.get("directory") if fields["scope"] == "project" else None
+        with self.lock:
+            self.check_open()
+            self.db.execute(
+                "INSERT INTO automation_rules VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    rule_id,
+                    fields["kind"],
+                    fields["target"],
+                    fields["pattern"],
+                    fields["scope"],
+                    directory,
+                    int(fields["enabled"]),
+                    fields.get("preset"),
+                    created_at,
+                ),
+            )
+            self.db.commit()
+            total = self.db.execute("SELECT COUNT(*) FROM automation_rules").fetchone()[0]
+        self.sweep_automation()
+        self.log.info("permissions.rules action=create count=%d", total)
+        return {
+            "id": rule_id,
+            "kind": fields["kind"],
+            "target": fields["target"],
+            "pattern": fields["pattern"],
+            "scope": fields["scope"],
+            **({"directory": directory} if directory else {}),
+            "enabled": fields["enabled"],
+            **({"preset": fields["preset"]} if fields.get("preset") else {}),
+            "createdAt": created_at,
+        }
+
+    def update_automation_rule(self, rule_id, body):
+        fields = self._validate_rule_fields(body, partial=True)
+        if not fields:
+            raise ApiError(400, "invalid_rule", "Cần ít nhất một trường để cập nhật.")
+        with self.lock:
+            self.check_open()
+            row = self.db.execute(
+                "SELECT id,kind,target,pattern,scope,directory,enabled,preset,created_at "
+                "FROM automation_rules WHERE id=?",
+                (rule_id,),
+            ).fetchone()
+            if not row:
+                raise ApiError(404, "rule_not_found", "Không tìm thấy luật duyệt quyền.")
+            current = {
+                "kind": row[1],
+                "target": row[2],
+                "pattern": row[3],
+                "scope": row[4],
+                "directory": row[5],
+                "enabled": bool(row[6]),
+                "preset": row[7],
+                "createdAt": row[8],
+            }
+            current.update(fields)
+            if current["scope"] == "project" and (not current.get("directory") or not os.path.isabs(current["directory"])):
+                raise ApiError(400, "invalid_rule", "Phạm vi project cần đường dẫn thư mục tuyệt đối.")
+            if current["scope"] == "server":
+                current["directory"] = None
+            self.db.execute(
+                "UPDATE automation_rules SET kind=?,target=?,pattern=?,scope=?,directory=?,enabled=?,preset=? WHERE id=?",
+                (
+                    current["kind"],
+                    current["target"],
+                    current["pattern"],
+                    current["scope"],
+                    current["directory"],
+                    int(current["enabled"]),
+                    current["preset"],
+                    rule_id,
+                ),
+            )
+            self.db.commit()
+            total = self.db.execute("SELECT COUNT(*) FROM automation_rules").fetchone()[0]
+        self.sweep_automation()
+        self.log.info("permissions.rules action=update count=%d", total)
+        return {
+            "id": rule_id,
+            "kind": current["kind"],
+            "target": current["target"],
+            "pattern": current["pattern"],
+            "scope": current["scope"],
+            **({"directory": current["directory"]} if current["directory"] else {}),
+            "enabled": current["enabled"],
+            **({"preset": current["preset"]} if current["preset"] else {}),
+            "createdAt": current["createdAt"],
+        }
+
+    def delete_automation_rule(self, rule_id):
+        with self.lock:
+            self.check_open()
+            exists = self.db.execute("SELECT 1 FROM automation_rules WHERE id=?", (rule_id,)).fetchone()
+            if not exists:
+                raise ApiError(404, "rule_not_found", "Không tìm thấy luật duyệt quyền.")
+            self.db.execute("DELETE FROM automation_rules WHERE id=?", (rule_id,))
+            self.db.commit()
+            total = self.db.execute("SELECT COUNT(*) FROM automation_rules").fetchone()[0]
+        self.sweep_automation()
+        self.log.info("permissions.rules action=delete count=%d", total)
+        return {"deleted": True, "id": rule_id}
+
+    def set_automation_preset(self, preset_id, body):
+        spec = BUILTIN_RULE_PRESETS.get(preset_id)
+        if spec is None:
+            raise ApiError(404, "preset_not_found", "Không tìm thấy bộ mẫu luật.")
+        if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
+            raise ApiError(400, "invalid_request", "Cần trường enabled kiểu boolean.")
+        enabled = body["enabled"]
+        created_at = now()
+        with self.lock:
+            self.check_open()
+            existing = self.db.execute(
+                "SELECT id FROM automation_rules WHERE preset=?",
+                (preset_id,),
+            ).fetchall()
+            if enabled:
+                if existing:
+                    self.db.execute(
+                        "UPDATE automation_rules SET enabled=1 WHERE preset=?",
+                        (preset_id,),
+                    )
+                else:
+                    for idx, item in enumerate(spec["rules"]):
+                        rid = f"preset:{preset_id}:{idx}"
+                        self.db.execute(
+                            "INSERT OR REPLACE INTO automation_rules VALUES (?,?,?,?,?,?,?,?,?)",
+                            (
+                                rid,
+                                item["kind"],
+                                item["target"],
+                                item["pattern"],
+                                "server",
+                                None,
+                                1,
+                                preset_id,
+                                created_at,
+                            ),
+                        )
+            else:
+                self.db.execute(
+                    "UPDATE automation_rules SET enabled=0 WHERE preset=?",
+                    (preset_id,),
+                )
+            self.db.commit()
+            rules = self._load_automation_rules()
+        self.sweep_automation()
+        self.log.info("permissions.rules action=preset count=%d", len(rules))
+        return {"rules": rules, "presets": self._preset_summaries(rules)}
+
+    def _session_directory_for_automation(self, sid, backend):
+        with self.lock:
+            try:
+                row = self.db.execute("SELECT value FROM sessions WHERE id=?", (sid,)).fetchone()
+            except sqlite3.OperationalError:
+                row = None
+            if row:
+                try:
+                    data = json.loads(row[0])
+                    if isinstance(data, dict) and isinstance(data.get("directory"), str):
+                        return data["directory"]
+                except ValueError:
+                    pass
+            if backend == "opencode":
+                bare = sid.split(":", 1)[1] if sid.startswith("opencode:") else sid
+                try:
+                    ctx = self.db.execute(
+                        "SELECT directory FROM opencode_automation_context WHERE session=?",
+                        (bare,),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    ctx = None
+                if ctx and isinstance(ctx[0], str):
+                    return ctx[0]
+        return None
+
+    def evaluate_automation_decision(self, sid, backend, tool, tool_input, *, directory=None):
         key = self.automation_key(backend, sid)
         access, merge, _access_source, _merge_source = self._automation_values(key)
-        if permission_merge_label(tool, values) is not None:
-            if not merge:
-                return "lệnh merge — Auto merge đang tắt"
-            if not access and not permission_only_merge(tool, values):
-                return "lệnh có cả truy cập và merge — Auto access đang tắt"
-            return None
-        return None if access else "yêu cầu truy cập — Auto access đang tắt cho session này"
+        session_dir = directory or self._session_directory_for_automation(sid, backend)
+        rules = self._load_automation_rules()
+        result = evaluate_permission_rules(
+            rules,
+            session_dir=session_dir,
+            tool=tool,
+            tool_input=tool_input,
+            auto_access=access,
+            auto_merge=merge,
+        )
+        if result["matchedRule"] is not None:
+            self.log.info("permissions.rules matched=1 kind=%s", result["matchedRule"]["kind"])
+        return result
+
+    def preview_automation_rules(self, body):
+        if not isinstance(body, dict):
+            raise ApiError(400, "invalid_request", "Yêu cầu thử luật không hợp lệ.")
+        tool = body.get("tool")
+        values = body.get("input")
+        if not isinstance(tool, str) or not isinstance(values, dict):
+            raise ApiError(400, "invalid_request", "Yêu cầu thử luật cần tool và input.")
+        session = body.get("session")
+        directory = body.get("directory") if isinstance(body.get("directory"), str) else None
+        if isinstance(session, str) and session.strip():
+            key = session_ref(session)
+            backend = key.split(":", 1)[0]
+            return self.evaluate_automation_decision(key, backend, tool, values, directory=directory)
+        rules = self._load_automation_rules()
+        auto_access = body.get("autoAccess") is True
+        auto_merge = body.get("autoMerge") is True
+        return evaluate_permission_rules(
+            rules,
+            session_dir=directory,
+            tool=tool,
+            tool_input=values,
+            auto_access=auto_access,
+            auto_merge=auto_merge,
+        )
+
+    def automation_reason(self, sid, backend, tool, tool_input, *, directory=None):
+        return self.evaluate_automation_decision(
+            sid, backend, tool, tool_input, directory=directory
+        )["reason"]
 
     def automation_allows(self, sid, backend, tool, tool_input):
         return self.automation_reason(sid, backend, tool, tool_input) is None
@@ -18147,11 +19143,20 @@ class Bridge:
 
     def record_automatic_permission(self, request):
         tool = request["tool"]
+        decision = self.evaluate_automation_decision(
+            request["sessionId"], request["backend"], tool, request["input"]
+        )
+        matched = decision.get("matchedRule")
         label = permission_merge_label(tool, request["input"])
+        if label is None and matched is not None:
+            label = matched["pattern"]
         if label is None:
             label = tool if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,47}", tool) else "công cụ"
-        self.bus.emit("permission.automated", request["sessionId"],
-                      {"id": request["id"], "decision": "once", "label": label}, request["backend"])
+        payload = {"id": request["id"], "decision": "once", "label": label}
+        if matched is not None:
+            payload["ruleId"] = matched["id"]
+            payload["rulePattern"] = matched["pattern"]
+        self.bus.emit("permission.automated", request["sessionId"], payload, request["backend"])
 
     def evaluate_automation(self, body):
         key = session_ref(body.get("session"))
@@ -18159,12 +19164,13 @@ class Bridge:
         tool, values = body.get("tool"), body.get("input")
         if not isinstance(tool, str) or not isinstance(values, dict):
             raise ApiError(400, "invalid_request", "Yêu cầu quyền không hợp lệ.")
-        reason = self.automation_reason(key, backend, tool, values)
+        directory = body.get("directory", "") if isinstance(body.get("directory"), str) else ""
+        decision = self.evaluate_automation_decision(key, backend, tool, values, directory=directory or None)
         if backend == "opencode" and "requestID" in body:
             row = {"id": body["requestID"], "sessionID": key.split(":", 1)[1],
                    "permission": tool, "metadata": values}
-            return self.process_opencode_permission(row, body.get("directory", ""))
-        return {"decision": "once" if reason is None else "ask", "reason": reason}
+            return self.process_opencode_permission(row, directory)
+        return decision
 
     def set_automation(self, sid, body):
         if not isinstance(body, dict):
@@ -18232,7 +19238,7 @@ class Bridge:
             if self.db.execute("SELECT 1 FROM opencode_automation_completed WHERE session=? AND request=?",
                                (sid, rid)).fetchone():
                 return {"decision": "once", "handled": True, "reason": None}
-            reason = self.automation_reason(sid, "opencode", tool, values)
+            reason = self.automation_reason(sid, "opencode", tool, values, directory=directory or None)
             if reason:
                 return manual(reason)
             base = self.opencode_base()
@@ -20063,6 +21069,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and path == ["automation", "evaluate"]:
                 self.respond(200, bridge.evaluate_automation(self.body()))
                 return
+            if self.command == "POST" and path == ["automation", "rules", "preview"]:
+                self.respond(200, bridge.preview_automation_rules(self.body()))
+                return
+            if self.command == "POST" and path == ["automation", "rules"]:
+                self.respond(201, bridge.create_automation_rule(self.body()))
+                return
+            if self.command == "POST" and len(path) == 4 and path[:3] == ["automation", "rules", "presets"]:
+                self.respond(200, bridge.set_automation_preset(path[3], self.body()))
+                return
             if self.command == "GET":
                 if path == ["events"]:
                     self.events()
@@ -20136,6 +21151,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = bridge.session_detail(path[1], refresh=query.get("refresh") == ["1"])
                 elif path == ["permissions"]:
                     result = bridge.permissions()
+                elif path == ["automation", "rules"]:
+                    result = bridge.list_automation_rules()
                 elif path == ["models"] and query.get("backend") == ["codex"]:
                     with bridge.lock, bridge.codex.checked():
                         result = [{key: row[key] for key in ("model", "displayName", "inputModalities", "isDefault")}
@@ -20151,7 +21168,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
                 self.respond(200, result)
             elif self.command == "DELETE":
-                if len(path) == 4 and path[0] == "sessions" and path[2] == "queue":
+                if len(path) == 3 and path[:2] == ["automation", "rules"]:
+                    self.respond(200, bridge.delete_automation_rule(path[2]))
+                elif len(path) == 4 and path[0] == "sessions" and path[2] == "queue":
                     self.respond(200, bridge.terminal_queue.cancel(path[1], path[3]))
                 elif len(path) == 2 and path[0] == "accounts":
                     self.respond(200, bridge.hide_account(path[1], query.get("mode", ["hide"])[0]))
@@ -20173,9 +21192,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
             elif self.command == "PATCH":
-                if len(path) != 2 or path[0] != "sessions":
+                if len(path) == 3 and path[:2] == ["automation", "rules"]:
+                    self.respond(200, bridge.update_automation_rule(path[2], self.body()))
+                elif len(path) == 2 and path[0] == "sessions":
+                    self.respond(200, bridge.archive(path[1], self.body()))
+                else:
                     raise ApiError(404, "not_found", "Không tìm thấy endpoint.")
-                self.respond(200, bridge.archive(path[1], self.body()))
             else:
                 if self.command == "POST" and path == ["codex", "recovery"]:
                     body = self.body()

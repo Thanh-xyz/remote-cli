@@ -8,6 +8,7 @@ import '../../core/opencode/models.dart';
 import '../../core/opencode/opencode_v2_adapter.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/widgets/widgets.dart';
+import 'permission_automation_policy.dart';
 import 'session_automation.dart';
 
 class _AutomationReason extends StatelessWidget {
@@ -143,6 +144,57 @@ class _PermissionDetailsState extends State<_PermissionDetails> {
         },
       ),
     );
+  }
+
+  Future<void> _showAlwaysAllowDialog(
+    BuildContext context,
+    String initialPattern,
+  ) async {
+    final controller = TextEditingController(text: initialPattern);
+    final savedPattern = await showCupertinoDialog<String>(
+      context: context,
+      builder: (dialogContext) => CupertinoAlertDialog(
+        title: const Text('Luôn cho phép lệnh kiểu này'),
+        content: Padding(
+          padding: const EdgeInsets.only(top: 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Sửa mẫu tiền tố lệnh trước khi lưu. Luật sẽ áp dụng khi Auto access tắt và duyệt luôn yêu cầu này một lần.',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 10),
+              CupertinoTextField(
+                key: const ValueKey('always-allow-pattern-input'),
+                controller: controller,
+                autofocus: true,
+                placeholder: 'Ví dụ: npm test',
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Huỷ'),
+          ),
+          CupertinoDialogAction(
+            key: const ValueKey('always-allow-pattern-save'),
+            isDefaultAction: true,
+            onPressed: () {
+              final value = controller.text.trim();
+              if (value.isEmpty) return;
+              Navigator.pop(dialogContext, value);
+            },
+            child: const Text('Lưu & duyệt'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (savedPattern == null || savedPattern.isEmpty) return;
+    await onAlwaysAllowCommand?.call(savedPattern);
   }
 }
 
@@ -339,6 +391,7 @@ class PermissionCard extends StatelessWidget {
     super.key,
     required this.request,
     required this.onReply,
+    this.onAlwaysAllowCommand,
     this.replying,
     this.enabled = true,
     this.disabledReason = 'Mất kết nối — không thể duyệt. Đang kết nối lại…',
@@ -348,6 +401,7 @@ class PermissionCard extends StatelessWidget {
   final bool enabled;
   final String disabledReason;
   final void Function(PermissionReply) onReply;
+  final Future<void> Function(String pattern)? onAlwaysAllowCommand;
 
   @override
   Widget build(BuildContext context) {
@@ -373,6 +427,18 @@ class PermissionCard extends StatelessWidget {
     final scope = request.patterns.join(', ');
     final alwaysScope =
         (request.always.isEmpty ? request.patterns : request.always).join(', ');
+    final automationReason = switch (request) {
+      ExplainedPermissionRequest(:final reason) => reason,
+      _ => null,
+    };
+    final suggestedPattern =
+        onAlwaysAllowCommand != null &&
+            canOfferAlwaysAllowRule(
+              command: command,
+              automationReason: automationReason,
+            )
+        ? suggestedAllowPatternForCommand(command)
+        : null;
     return RequestFrame(
       hint: enabled ? 'Chạm một nút là gửi luôn' : disabledReason,
       child: Column(
@@ -500,6 +566,24 @@ class PermissionCard extends StatelessWidget {
               ],
             ],
           ),
+          if (suggestedPattern != null) ...[
+            const SizedBox(height: 8),
+            SecondaryButton(
+              key: ValueKey('${request.id}-always-allow-rule'),
+              onPressed: !enabled || replying != null
+                  ? null
+                  : () => _showAlwaysAllowDialog(context, suggestedPattern),
+              child: Text(
+                'Luôn cho phép lệnh kiểu này',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: IosColors.resolve(IosColors.accent, context),
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 10),
           Text(
             request.allowsReply(PermissionReply.always)
@@ -517,6 +601,57 @@ class PermissionCard extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  Future<void> _showAlwaysAllowDialog(
+    BuildContext context,
+    String initialPattern,
+  ) async {
+    final controller = TextEditingController(text: initialPattern);
+    final savedPattern = await showCupertinoDialog<String>(
+      context: context,
+      builder: (dialogContext) => CupertinoAlertDialog(
+        title: const Text('Luôn cho phép lệnh kiểu này'),
+        content: Padding(
+          padding: const EdgeInsets.only(top: 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Sửa mẫu tiền tố lệnh trước khi lưu. Luật sẽ áp dụng khi Auto access tắt và duyệt luôn yêu cầu này một lần.',
+                style: TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 10),
+              CupertinoTextField(
+                key: const ValueKey('always-allow-pattern-input'),
+                controller: controller,
+                autofocus: true,
+                placeholder: 'Ví dụ: npm test',
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Huỷ'),
+          ),
+          CupertinoDialogAction(
+            key: const ValueKey('always-allow-pattern-save'),
+            isDefaultAction: true,
+            onPressed: () {
+              final value = controller.text.trim();
+              if (value.isEmpty) return;
+              Navigator.pop(dialogContext, value);
+            },
+            child: const Text('Lưu & duyệt'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (savedPattern == null || savedPattern.isEmpty) return;
+    await onAlwaysAllowCommand?.call(savedPattern);
   }
 }
 

@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'features/servers/server_form_screen.dart';
 import 'features/servers/server_list_screen.dart';
 import 'features/servers/connection_screen.dart';
+import 'features/settings/permission_rules_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/servers/provider_profiles_screen.dart';
 import 'features/onboarding/model_provider_screen.dart';
@@ -133,6 +134,19 @@ final routerProvider = Provider<GoRouter>((ref) {
                         key: ValueKey('ports-${state.pathParameters['id']}'),
                         serverId: state.pathParameters['id']!,
                         sessionId: state.uri.queryParameters['sessionId'],
+                      ),
+                    ),
+                  ),
+                  GoRoute(
+                    path: 'servers/:id/permission-rules',
+                    parentNavigatorKey: root,
+                    pageBuilder: (context, state) => _page(
+                      state,
+                      PermissionRulesScreen(
+                        key: ValueKey(
+                          'permission-rules-${state.pathParameters['id']}',
+                        ),
+                        serverId: state.pathParameters['id']!,
                       ),
                     ),
                   ),

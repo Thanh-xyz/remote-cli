@@ -63,6 +63,7 @@ class BridgeCapabilities extends UnmodifiableMapView<String, dynamic> {
   bool get terminalQueue => this['terminalQueue'] == true;
   bool get bgAttach => this['bgAttach'] == true;
   bool get permissionAutomation => this['permissionAutomation'] == true;
+  bool get automationRules => this['automationRules'] == true;
   String? get permissionMode => this['permissionMode'] as String?;
 }
 
@@ -255,6 +256,7 @@ class BridgeInfo {
     : version = json['version'] as String,
       pid = json['pid'] as int,
       managedBridge = json['managedBridge'] == true,
+      automationRules = json['automationRules'] == true,
       scriptSha256 = json['scriptSha256'] is String
           ? json['scriptSha256'] as String
           : null,
@@ -266,9 +268,119 @@ class BridgeInfo {
   final String version;
   final int pid;
   final bool managedBridge;
+  final bool automationRules;
   final String? scriptSha256;
   final int? autoArchiveMinutes;
   final List<BridgeBackendInfo> backends;
+}
+
+class BridgeAutomationRule {
+  const BridgeAutomationRule({
+    required this.id,
+    required this.kind,
+    required this.target,
+    required this.pattern,
+    required this.scope,
+    this.directory,
+    required this.enabled,
+    this.preset,
+    required this.createdAt,
+  });
+
+  factory BridgeAutomationRule.fromJson(Map<String, dynamic> json) =>
+      BridgeAutomationRule(
+        id: json['id'] as String,
+        kind: json['kind'] as String,
+        target: json['target'] as String,
+        pattern: json['pattern'] as String,
+        scope: (json['scope'] as String?) ?? 'server',
+        directory: json['directory'] as String?,
+        enabled: json['enabled'] == true,
+        preset: json['preset'] as String?,
+        createdAt: (json['createdAt'] as String?) ?? '',
+      );
+
+  final String id;
+  final String kind;
+  final String target;
+  final String pattern;
+  final String scope;
+  final String? directory;
+  final bool enabled;
+  final String? preset;
+  final String createdAt;
+
+  bool get isAllow => kind == 'allow';
+  bool get isAsk => kind == 'ask';
+}
+
+class BridgeAutomationPreset {
+  const BridgeAutomationPreset({
+    required this.id,
+    required this.name,
+    required this.kind,
+    required this.count,
+    required this.enabledCount,
+    required this.enabled,
+  });
+
+  factory BridgeAutomationPreset.fromJson(Map<String, dynamic> json) =>
+      BridgeAutomationPreset(
+        id: json['id'] as String,
+        name: json['name'] as String,
+        kind: json['kind'] as String,
+        count: (json['count'] as num?)?.toInt() ?? 0,
+        enabledCount: (json['enabledCount'] as num?)?.toInt() ?? 0,
+        enabled: json['enabled'] == true,
+      );
+
+  final String id;
+  final String name;
+  final String kind;
+  final int count;
+  final int enabledCount;
+  final bool enabled;
+}
+
+class BridgeAutomationRulesSnapshot {
+  const BridgeAutomationRulesSnapshot({
+    required this.rules,
+    required this.presets,
+  });
+
+  factory BridgeAutomationRulesSnapshot.fromJson(Map<String, dynamic> json) =>
+      BridgeAutomationRulesSnapshot(
+        rules: bridgeList(json['rules'], BridgeAutomationRule.fromJson),
+        presets: bridgeList(json['presets'], BridgeAutomationPreset.fromJson),
+      );
+
+  final List<BridgeAutomationRule> rules;
+  final List<BridgeAutomationPreset> presets;
+}
+
+class BridgeRulePreviewResult {
+  const BridgeRulePreviewResult({
+    required this.decision,
+    this.reason,
+    this.matchedRule,
+  });
+
+  factory BridgeRulePreviewResult.fromJson(Map<String, dynamic> json) =>
+      BridgeRulePreviewResult(
+        decision: (json['decision'] as String?) ?? 'ask',
+        reason: json['reason'] as String?,
+        matchedRule: json['matchedRule'] is Map<String, dynamic>
+            ? BridgeAutomationRule.fromJson(
+                bridgeObject(json['matchedRule']),
+              )
+            : null,
+      );
+
+  final String decision;
+  final String? reason;
+  final BridgeAutomationRule? matchedRule;
+
+  bool get isOnce => decision == 'once';
 }
 
 class BackgroundWork {

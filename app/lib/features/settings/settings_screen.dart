@@ -15,6 +15,7 @@ import '../servers/provider_repository.dart';
 import '../servers/server_repository.dart';
 import '../servers/server_cli_settings.dart';
 import 'app_settings.dart';
+import 'permission_rules_screen.dart';
 import 'settings_controller.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
@@ -170,6 +171,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 onTap: () => Navigator.of(context).push(
                   CupertinoPageRoute<void>(
                     builder: (_) => ServerCliSettings(serverId: server.id),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      if (servers.isNotEmpty)
+        GroupedSection(
+          title: 'Luật duyệt quyền',
+          footer: const Text(
+            'Tự cho phép lệnh an toàn khi Auto access tắt, và luôn hỏi với lệnh nguy hiểm kể cả khi Auto access bật.',
+          ),
+          children: [
+            for (final server in servers)
+              GroupedRow(
+                key: ValueKey('settings-rules-${server.id}'),
+                title: Text(server.name),
+                subtitle: const Text('Quản lý bộ mẫu, luật lệnh/đường dẫn và thử lệnh'),
+                chevron: true,
+                onTap: () => Navigator.of(context).push(
+                  CupertinoPageRoute<void>(
+                    builder: (_) => PermissionRulesScreen(serverId: server.id),
                   ),
                 ),
               ),
