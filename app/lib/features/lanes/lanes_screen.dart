@@ -127,6 +127,12 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
         ),
         actions: [
           IconButton(
+            key: const ValueKey('open-ports-screen'),
+            tooltip: 'Cổng preview',
+            onPressed: () => context.push('$_serverPath/ports'),
+            icon: const Icon(Icons.language),
+          ),
+          IconButton(
             tooltip: 'Dọn dẹp',
             onPressed: () => openCleanup(context, serverId: widget.serverId),
             icon: const Icon(Icons.cleaning_services_outlined),

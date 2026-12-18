@@ -30,11 +30,24 @@ class ConnectionForwarder implements PortForwarder {
   int get localPort => _server!.port;
 
   @override
-  Future<int> start(int remotePort) async {
+  Future<int> start(
+    int remotePort, {
+    String remoteHost = '127.0.0.1',
+    int preferredLocalPort = 0,
+  }) async {
     if (_closed || _server != null) {
       throw StateError('Tunnel đã đóng hoặc đang chạy.');
     }
-    final server = await bind(InternetAddress.loopbackIPv4, 0);
+    ServerSocket server;
+    if (preferredLocalPort >= 1024 && preferredLocalPort <= 65535) {
+      try {
+        server = await bind(InternetAddress.loopbackIPv4, preferredLocalPort);
+      } on SocketException {
+        server = await bind(InternetAddress.loopbackIPv4, 0);
+      }
+    } else {
+      server = await bind(InternetAddress.loopbackIPv4, 0);
+    }
     if (_closed) {
       await server.close();
       throw const ConnectionCancelled();
@@ -48,7 +61,7 @@ class ConnectionForwarder implements PortForwarder {
         }
         final connection = _TunnelSocket(socket);
         _connections.add(connection);
-        unawaited(_pipe(connection, remotePort));
+        unawaited(_pipe(connection, remotePort, remoteHost: remoteHost));
       },
       onError: (Object _) {
         // A client can reset a queued socket before accept (for example while
@@ -61,7 +74,11 @@ class ConnectionForwarder implements PortForwarder {
     return server.port;
   }
 
-  Future<void> _pipe(_TunnelSocket connection, int remotePort) async {
+  Future<void> _pipe(
+    _TunnelSocket connection,
+    int remotePort, {
+    String remoteHost = '127.0.0.1',
+  }) async {
     // Listen immediately, including while SSH is still opening the channel, so
     // a cancelled HTTP connection also cancels ownership of a late channel.
     final pending = <List<int>>[];
@@ -85,7 +102,7 @@ class ConnectionForwarder implements PortForwarder {
     );
     StreamSubscription<List<int>>? remote;
     try {
-      final opening = _ssh.forwardLocal('127.0.0.1', remotePort).then((
+      final opening = _ssh.forwardLocal(remoteHost, remotePort).then((
         channel,
       ) {
         if (connection.closed || _closed) {

@@ -28,6 +28,8 @@ import '../../core/outbox/outbox_controller.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/opencode_client.dart' show ContextCompactionOutcome;
+import '../../core/preview/port_parser.dart';
+import '../../core/preview/port_preview_manager.dart';
 import '../../core/storage/chat_image_store.dart';
 import '../../core/opencode/semver.dart';
 import '../../ui/theme/ios_theme.dart';
@@ -173,6 +175,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   bool _pickingImage = false;
   bool _sendNow = false;
   bool _resyncing = false;
+  String? _lastScannedMessageId;
+  int _lastScannedPartCount = 0;
+  late final PortPreviewManager _portPreview;
   final _requestKeys = <String, GlobalKey>{};
   List<ChatMessage>? _timestampMessages;
   int? _timestampToken;
@@ -202,6 +207,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ));
       });
     }
+    _portPreview = ref.read(portPreviewProvider(widget.serverId).notifier);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _portPreview.addWatcher();
+    });
     scheduleMicrotask(() {
       if (mounted) {
         unawaited(
@@ -216,6 +225,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   @override
   void dispose() {
+    _portPreview.removeWatcher();
     _text.dispose();
     _clock?.cancel();
     _scroll.dispose();
@@ -1385,6 +1395,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         setState(() => _newMessages = false);
       }
     });
+    ref.listen(pendingPreviewFeedbackProvider, (before, next) {
+      final feedback = ref
+          .read(pendingPreviewFeedbackProvider.notifier)
+          .takeFeedback(widget.serverId, widget.lane.id);
+      if (feedback != null && feedback.isNotEmpty && mounted) {
+        final existing = _text.text;
+        final combined = existing.trim().isEmpty
+            ? feedback
+            : '$existing\n\n$feedback';
+        _text.value = TextEditingValue(
+          text: combined,
+          selection: TextSelection.collapsed(offset: combined.length),
+        );
+        ref.read(chatPreferencesProvider(_key).notifier).draft(combined);
+        _inputFocus.requestFocus();
+      }
+    });
     ref.listen(handoffControllerProvider(widget.serverId), (before, next) {
       final old = before?[widget.lane.id]?.decision;
       final current = next[widget.lane.id]?.decision;
@@ -1398,6 +1425,36 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         );
       }
     });
+    final previewPorts = ref.watch(
+      portPreviewProvider(widget.serverId).select((s) => s.ports),
+    );
+    final lanePorts = previewPorts
+        .where((p) => portMatchesProject(p, widget.lane.directory))
+        .toList();
+    if (state.messages.isNotEmpty) {
+      final latest = state.messages.last;
+      if (latest.info.role == 'assistant' &&
+          (latest.info.id != _lastScannedMessageId ||
+              latest.parts.length != _lastScannedPartCount)) {
+        _lastScannedMessageId = latest.info.id;
+        _lastScannedPartCount = latest.parts.length;
+        final mentioned = <int>{};
+        for (final part in latest.parts) {
+          if (part.text.isNotEmpty) {
+            mentioned.addAll(extractLocalhostPortsFromText(part.text));
+          }
+          final output = part.toolState['output'];
+          if (output is String && output.isNotEmpty) {
+            mentioned.addAll(extractLocalhostPortsFromText(output));
+          }
+        }
+        if (mentioned.isNotEmpty) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _portPreview.notifyMentionedPorts(mentioned);
+          });
+        }
+      }
+    }
     final page = Scaffold(
       body: CupertinoPageScaffold(
         backgroundColor: IosColors.resolve(
@@ -2275,6 +2332,56 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     ),
                                   );
                                 },
+                              ),
+                            if (lanePorts.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 6),
+                                child: Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: CupertinoButton(
+                                    key: const ValueKey('chat-preview-chip'),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 5,
+                                    ),
+                                    minimumSize: const Size(0, 30),
+                                    color: IosColors.resolve(
+                                      IosColors.groupedBackground,
+                                      context,
+                                    ),
+                                    borderRadius: BorderRadius.circular(14),
+                                    onPressed: () {
+                                      final sid = Uri.encodeQueryComponent(
+                                        widget.lane.id,
+                                      );
+                                      final srv = Uri.encodeComponent(
+                                        widget.serverId,
+                                      );
+                                      if (lanePorts.length == 1) {
+                                        context.push(
+                                          '/servers/$srv/ports/${lanePorts.first.port}?sessionId=$sid',
+                                        );
+                                      } else {
+                                        context.push(
+                                          '/servers/$srv/ports?sessionId=$sid',
+                                        );
+                                      }
+                                    },
+                                    child: Text(
+                                      lanePorts.length == 1
+                                          ? '🌐 :${lanePorts.first.port} Mở preview'
+                                          : '🌐 ${lanePorts.length} cổng',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                        color: IosColors.resolve(
+                                          IosColors.accent,
+                                          context,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               ),
                             Row(
                               crossAxisAlignment: CrossAxisAlignment.end,
