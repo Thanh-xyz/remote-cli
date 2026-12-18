@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/live_status/live_status_summary.dart';
 import '../../core/notify/notification_intent.dart';
 import '../../core/storage/secure_store.dart';
 import 'app_settings.dart';
@@ -98,4 +99,10 @@ class SettingsController extends AsyncNotifier<AppSettings> {
       speechSilenceSeconds: seconds.clamp(2, 10),
     ),
   );
+
+  Future<void> setLiveActivityMode(LiveActivityMode mode) =>
+      _update((current) => current.copyWith(liveActivityMode: mode));
+
+  Future<void> setHideLiveActivityTitles(bool hide) =>
+      _update((current) => current.copyWith(hideLiveActivityTitles: hide));
 }
