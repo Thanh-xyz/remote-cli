@@ -3690,13 +3690,22 @@ def auth_cli(args):
         config = getattr(args, "auth_config_dir", None)
         if config and (args.auth_backend not in ("claude", "antigravity") or not os.path.isabs(config)):
             raise ValueError("Invalid account directory")
-        if args.auth_backend == "antigravity" and config:
+        if args.auth_backend == "antigravity":
             store = AntigravityAccountStore()
-            if not store.is_valid_home_dir(config):
-                raise ValueError("Invalid Antigravity account directory")
-            aid = Path(config).resolve().name
-            credentials = BackendCredentials(Path(config) / "remote-cli")
-            base = store.env_for(aid, os.environ)
+            if config:
+                if not store.is_valid_home_dir(config):
+                    raise ValueError("Invalid Antigravity account directory")
+                aid = Path(config).resolve().name
+                credentials = BackendCredentials(Path(config) / "remote-cli")
+                base = store.env_for(aid, os.environ)
+            else:
+                active_id = store.active_id()
+                if active_id != "default":
+                    active_home = store.account_home(active_id)
+                    credentials = BackendCredentials(active_home / "remote-cli")
+                else:
+                    credentials = BackendCredentials(None)
+                base = store.env_for(active_id, os.environ)
         else:
             scoped = config and Path(config).resolve() != (Path.home() / ".claude").resolve()
             credentials = BackendCredentials(Path(config) / "remote-cli" if scoped else None)
