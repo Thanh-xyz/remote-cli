@@ -982,8 +982,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     try {
       await ref
           .read(connectionManagerProvider.notifier)
-          .resync(widget.serverId);
+          .resync(widget.serverId, force: true);
       if (!mounted) return;
+      ref.invalidate(bridgeTransportProvider(widget.serverId));
       await Future.wait([
         _controller.refresh(),
         ref.read(lanesControllerProvider(widget.serverId).notifier).refresh(),
@@ -2776,15 +2777,53 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     icon: Icons.stop_rounded,
                                     label: 'Dừng agent',
                                   ),
-                                if (state.busy || state.thinking)
+                                if (state.busy ||
+                                    state.thinking ||
+                                    state.sessionState ==
+                                        AgentSessionState.running ||
+                                    ref.watch(
+                                      lanesControllerProvider(
+                                        widget.serverId,
+                                      ).select((lanesState) {
+                                        final l =
+                                            lanesState.lanes[widget.lane.id];
+                                        return l != null &&
+                                            l.isRunning &&
+                                            !l.isWaiting;
+                                      }),
+                                    ))
                                   Padding(
                                     padding: const EdgeInsets.only(right: 4),
-                                    child: ChatComposerButton(
-                                      key: const ValueKey('chat-working-spinner'),
-                                      label: 'Agent đang làm việc',
-                                      icon: Icons.autorenew_rounded,
-                                      busy: true,
-                                      onPressed: null,
+                                    child: Tooltip(
+                                      message: 'Agent đang làm việc',
+                                      child: Container(
+                                        key: const ValueKey(
+                                          'chat-working-spinner',
+                                        ),
+                                        width: 36,
+                                        height: 36,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: IosColors.resolve(
+                                            IosColors.accent,
+                                            context,
+                                          ).withValues(alpha: 0.16),
+                                          border: Border.all(
+                                            color: IosColors.resolve(
+                                              IosColors.accent,
+                                              context,
+                                            ).withValues(alpha: 0.45),
+                                          ),
+                                        ),
+                                        alignment: Alignment.center,
+                                        child: CupertinoActivityIndicator(
+                                          radius: 10,
+                                          color: IosColors.resolve(
+                                            IosColors.accent,
+                                            context,
+                                          ),
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 if (queueMode)

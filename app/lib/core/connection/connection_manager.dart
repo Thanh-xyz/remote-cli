@@ -1295,7 +1295,16 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
   /// Active resync for one server: reconnects if disconnected/reconnecting,
   /// or probes the live tunnel and replaces stale SSH routes immediately
   /// (e.g. after iOS wakes from sleep or user taps the Đồng bộ button).
-  Future<void> resync(String serverId, {String reason = 'manual_retry'}) async {
+  Future<void> resync(
+    String serverId, {
+    String reason = 'manual_retry',
+    bool force = false,
+  }) async {
+    if (force) {
+      await disconnect(serverId);
+      await connect(serverId);
+      return;
+    }
     final current = state[serverId];
     final attempt = _attempts[serverId];
     if (attempt == null ||
@@ -1366,15 +1375,23 @@ class ConnectionManager extends Notifier<Map<String, ServerConnection>> {
     }
   }
 
-  Future<void> resyncAll({String reason = 'manual_retry'}) async {
+  Future<void> resyncAll({
+    String reason = 'manual_retry',
+    bool force = false,
+  }) async {
     final ids = <String>{
       ..._attempts.keys,
       ...state.entries
-          .where((e) => e.value.status == ConnectionStatus.failed)
+          .where(
+            (e) =>
+                e.value.status == ConnectionStatus.failed ||
+                e.value.status == ConnectionStatus.ready ||
+                e.value.status == ConnectionStatus.reconnecting,
+          )
           .map((e) => e.key),
     };
     await Future.wait([
-      for (final id in ids) resync(id, reason: reason),
+      for (final id in ids) resync(id, reason: reason, force: force),
     ]);
   }
 
