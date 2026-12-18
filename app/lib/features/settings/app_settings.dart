@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import '../../core/live_status/live_status_summary.dart';
 import '../../core/notify/notification_intent.dart';
 import '../../core/speech/speech_service.dart';
 
@@ -20,6 +21,8 @@ class AppSettings {
     this.notificationDefaultsVersion = currentNotificationDefaultsVersion,
     this.speechLocale = defaultSpeechLocale,
     this.speechSilenceSeconds = defaultSpeechSilenceSeconds,
+    this.liveActivityMode = LiveActivityMode.auto,
+    this.hideLiveActivityTitles = false,
   });
 
   final Set<NotificationKind> disabledKinds;
@@ -35,6 +38,8 @@ class AppSettings {
   final int notificationDefaultsVersion;
   final String speechLocale;
   final int speechSilenceSeconds;
+  final LiveActivityMode liveActivityMode;
+  final bool hideLiveActivityTitles;
 
   bool get needsNotificationDefaultsMigration =>
       notificationDefaultsVersion < currentNotificationDefaultsVersion;
@@ -72,6 +77,8 @@ class AppSettings {
     int? notificationDefaultsVersion,
     String? speechLocale,
     int? speechSilenceSeconds,
+    LiveActivityMode? liveActivityMode,
+    bool? hideLiveActivityTitles,
   }) => AppSettings(
     disabledKinds: disabledKinds ?? this.disabledKinds,
     serverDisabledKinds: serverDisabledKinds ?? this.serverDisabledKinds,
@@ -90,6 +97,9 @@ class AppSettings {
         notificationDefaultsVersion ?? this.notificationDefaultsVersion,
     speechLocale: speechLocale ?? this.speechLocale,
     speechSilenceSeconds: speechSilenceSeconds ?? this.speechSilenceSeconds,
+    liveActivityMode: liveActivityMode ?? this.liveActivityMode,
+    hideLiveActivityTitles:
+        hideLiveActivityTitles ?? this.hideLiveActivityTitles,
   );
 
   String encode() => jsonEncode({
@@ -107,6 +117,8 @@ class AppSettings {
     'notificationDefaultsVersion': notificationDefaultsVersion,
     'speechLocale': speechLocale,
     'speechSilenceSeconds': speechSilenceSeconds,
+    'liveActivityMode': liveActivityMode.name,
+    'hideLiveActivityTitles': hideLiveActivityTitles,
   });
 
   factory AppSettings.decode(String encoded) {
@@ -150,6 +162,11 @@ class AppSettings {
               maxSpeechSilenceSeconds,
             )
           : defaultSpeechSilenceSeconds,
+      liveActivityMode: LiveActivityMode.values.firstWhere(
+        (m) => m.name == json['liveActivityMode'],
+        orElse: () => LiveActivityMode.auto,
+      ),
+      hideLiveActivityTitles: json['hideLiveActivityTitles'] == true,
     );
   }
 }

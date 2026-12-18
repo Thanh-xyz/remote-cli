@@ -2776,6 +2776,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     icon: Icons.stop_rounded,
                                     label: 'Dừng agent',
                                   ),
+                                if (state.busy || state.thinking)
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 4),
+                                    child: ChatComposerButton(
+                                      key: const ValueKey('chat-working-spinner'),
+                                      label: 'Agent đang làm việc',
+                                      icon: Icons.autorenew_rounded,
+                                      busy: true,
+                                      onPressed: null,
+                                    ),
+                                  ),
                                 if (queueMode)
                                   ChatComposerButton(
                                     key: const ValueKey('queue-send'),

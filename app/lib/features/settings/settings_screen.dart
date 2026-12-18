@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/background/background_keeper.dart';
 import '../../core/notify/local_notifier.dart';
+import '../../core/live_status/live_status_summary.dart';
 import '../../core/notify/notification_intent.dart';
 import '../../core/notify/notification_permission.dart';
 import '../../ui/theme/ios_theme.dart';
@@ -207,6 +208,62 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             settings.keepBackgroundConnection,
             controller.setKeepBackground,
             subtitle: 'Dùng định vị để iOS không dừng app',
+          ),
+        ],
+      ),
+      GroupedSection(
+        title: 'Live Activity',
+        footer: const Text(
+          'Hiện số lane đang chạy, chờ duyệt và lỗi trên màn hình khoá / Dynamic Island (Android dùng thông báo chạy nền). Không hiện nội dung tin nhắn.',
+        ),
+        children: [
+          _value(
+            'live-activity-mode',
+            'Live Activity',
+            switch (settings.liveActivityMode) {
+              LiveActivityMode.auto => 'Tự động',
+              LiveActivityMode.always => 'Luôn hiện khi có kết nối',
+              LiveActivityMode.off => 'Tắt',
+            },
+            () async {
+              final value = await showCupertinoModalPopup<LiveActivityMode>(
+                context: context,
+                builder: (context) => CupertinoActionSheet(
+                  title: const Text('Live Activity'),
+                  actions: [
+                    CupertinoActionSheetAction(
+                      onPressed: () =>
+                          Navigator.pop(context, LiveActivityMode.auto),
+                      child: const Text('Tự động'),
+                    ),
+                    CupertinoActionSheetAction(
+                      onPressed: () =>
+                          Navigator.pop(context, LiveActivityMode.always),
+                      child: const Text('Luôn hiện khi có kết nối'),
+                    ),
+                    CupertinoActionSheetAction(
+                      onPressed: () =>
+                          Navigator.pop(context, LiveActivityMode.off),
+                      child: const Text('Tắt'),
+                    ),
+                  ],
+                  cancelButton: CupertinoActionSheetAction(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Huỷ'),
+                  ),
+                ),
+              );
+              if (mounted && value != null) {
+                await _save(() => controller.setLiveActivityMode(value));
+              }
+            },
+          ),
+          _switch(
+            'hide-live-activity-titles',
+            'Ẩn tiêu đề trên màn hình khoá',
+            settings.hideLiveActivityTitles,
+            controller.setHideLiveActivityTitles,
+            subtitle: 'Thay tiêu đề phiên bằng tên project',
           ),
         ],
       ),

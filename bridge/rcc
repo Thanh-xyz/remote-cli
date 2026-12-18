@@ -660,6 +660,11 @@ class Wrapper:
         if state != "busy":
             return {"ok": False, "error": "terminal_busy" if state != "idle" else "terminal_idle"}
         self.write_child(b"\x1b")
+        if self.backend == "agy":
+            # Antigravity TUI sometimes needs a second Escape while running a tool.
+            self.settle(0.25)
+            if self.alive and self.state()[0] == "busy":
+                self.write_child(b"\x1b")
         return {"ok": True}
 
     def answer_card(self, steps):
