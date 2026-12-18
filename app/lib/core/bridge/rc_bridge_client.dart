@@ -927,6 +927,101 @@ class RcBridgeClient {
     ),
   );
 
+  Future<BridgeAutomationRulesSnapshot> automationRules() async =>
+      BridgeAutomationRulesSnapshot.fromJson(
+        bridgeObject(await request('GET', '/automation/rules')),
+      );
+
+  Future<BridgeAutomationRule> createAutomationRule({
+    required String kind,
+    required String target,
+    required String pattern,
+    String scope = 'server',
+    String? directory,
+    bool enabled = true,
+  }) async => BridgeAutomationRule.fromJson(
+    bridgeObject(
+      await request(
+        'POST',
+        '/automation/rules',
+        body: {
+          'kind': kind,
+          'target': target,
+          'pattern': pattern,
+          'scope': scope,
+          if (directory != null && directory.isNotEmpty) 'directory': directory,
+          'enabled': enabled,
+        },
+      ),
+    ),
+  );
+
+  Future<BridgeAutomationRule> updateAutomationRule(
+    String ruleId, {
+    String? kind,
+    String? target,
+    String? pattern,
+    String? scope,
+    String? directory,
+    bool? enabled,
+  }) async => BridgeAutomationRule.fromJson(
+    bridgeObject(
+      await request(
+        'PATCH',
+        '/automation/rules/${Uri.encodeComponent(ruleId)}',
+        body: {
+          'kind': ?kind,
+          'target': ?target,
+          'pattern': ?pattern,
+          'scope': ?scope,
+          'directory': ?directory,
+          'enabled': ?enabled,
+        },
+      ),
+    ),
+  );
+
+  Future<void> deleteAutomationRule(String ruleId) async {
+    await request('DELETE', '/automation/rules/${Uri.encodeComponent(ruleId)}');
+  }
+
+  Future<BridgeAutomationRulesSnapshot> setAutomationPreset(
+    String presetId, {
+    required bool enabled,
+  }) async => BridgeAutomationRulesSnapshot.fromJson(
+    bridgeObject(
+      await request(
+        'POST',
+        '/automation/rules/presets/${Uri.encodeComponent(presetId)}',
+        body: {'enabled': enabled},
+      ),
+    ),
+  );
+
+  Future<BridgeRulePreviewResult> previewAutomationRules({
+    required String tool,
+    required Map<String, dynamic> input,
+    String? session,
+    String? directory,
+    bool autoAccess = false,
+    bool autoMerge = false,
+  }) async => BridgeRulePreviewResult.fromJson(
+    bridgeObject(
+      await request(
+        'POST',
+        '/automation/rules/preview',
+        body: {
+          'tool': tool,
+          'input': input,
+          if (session != null && session.isNotEmpty) 'session': session,
+          if (directory != null && directory.isNotEmpty) 'directory': directory,
+          'autoAccess': autoAccess,
+          'autoMerge': autoMerge,
+        },
+      ),
+    ),
+  );
+
   Future<void> replyPermission(
     String id,
     BridgePermissionDecision decision, {

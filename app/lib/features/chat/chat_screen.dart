@@ -42,6 +42,7 @@ import '../servers/server_repository.dart';
 import '../servers/cli_login_steps.dart';
 import '../settings/settings_controller.dart';
 import '../lanes/lane_state.dart';
+import '../lanes/bridge_connection_provider.dart';
 import '../lanes/bridge_keychain_warning.dart';
 import '../lanes/lanes_controller.dart';
 import '../lanes/backend_lanes.dart';
@@ -338,6 +339,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         curve: Curves.easeOutCubic,
       ),
     );
+  }
+
+  bool get _bridgeSupportsAutomationRules {
+    final conn = ref.read(bridgeTransportProvider(widget.serverId)).asData?.value;
+    if (conn == null) return false;
+    return conn.info.automationRules ||
+        conn.info.backends.any(
+          (b) => b.capabilities?.automationRules == true,
+        );
+  }
+
+  Future<void> _alwaysAllowCommand(
+    PermissionRequest request,
+    String pattern,
+  ) async {
+    final conn = ref.read(bridgeTransportProvider(widget.serverId)).asData?.value;
+    if (conn == null) return;
+    await _perform(() async {
+      await conn.client.createAutomationRule(
+        kind: 'allow',
+        target: 'command',
+        pattern: pattern,
+        scope: 'server',
+      );
+      await _controller.replyPermission(request, PermissionReply.once);
+    });
   }
 
   Future<void> _perform(Future<void> Function() action) async {
@@ -1327,6 +1354,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           disabledReason: state.connected
               ? 'Đang đồng bộ yêu cầu quyền với server…'
               : 'Mất kết nối — không thể duyệt. Đang kết nối lại…',
+          onAlwaysAllowCommand: _bridgeSupportsAutomationRules
+              ? (pattern) => _alwaysAllowCommand(request, pattern)
+              : null,
           onReply: (reply) => unawaited(
             _perform(() => _controller.replyPermission(request, reply)),
           ),
