@@ -33,7 +33,7 @@ EXIT_CLI_NOT_FOUND = 65
 EXIT_ATTACH_FAILED = 66
 PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
 # Keys that answer a permission or question card without touching the input box.
-CARD_KEYS = re.compile(rb"(?:\x1b\[[A-D]|\x1b|\r|\t|[1-9])+\Z")
+CARD_KEYS = re.compile(rb"(?:\x1b\[[A-D]|\x1b|\r|\t| |[1-9])+\Z")
 # Subcommands and flags that never open the interactive screen.
 NON_INTERACTIVE = {
     "claude": {"-p", "--print", "-v", "--version", "-h", "--help", "agents", "auth", "auto-mode", "config",
@@ -100,8 +100,8 @@ class Draft:
                 elif kind == "clear" and idle:
                     self.dirty, self.entered, self.entered_at = False, False, None
                 # "noop" and "keep" leave the draft exactly as it was.
-            elif data[:1] == b"\x03":
-                # Ctrl-C clears the box only while idle; during a turn it interrupts.
+            elif data[:1] in (b"\x03", b"\x15"):
+                # Ctrl-C / Ctrl-U clears the input box while idle.
                 if idle:
                     self.dirty, self.entered, self.entered_at = False, False, None
                 data = data[1:]
@@ -440,19 +440,19 @@ def _agy_presence_session(pid):
     return fallback
 
 
-def _agy_transcript_busy(session_id):
-    """True when an explicit agy conversation's transcript ends in an active turn."""
+def _agy_transcript_state(session_id):
+    """Return 'busy', 'waiting' (ask_question card open), or 'idle' from transcript."""
     brain = os.path.expanduser("~/.gemini/antigravity-cli/brain")
     path = os.path.join(brain, session_id, ".system_generated", "logs", "transcript.jsonl")
     try:
         size = os.path.getsize(path)
         if size <= 0:
-            return False
+            return "idle"
         with open(path, "rb") as stream:
-            stream.seek(max(0, size - 16384))
+            stream.seek(max(0, size - 32768))
             lines = stream.read().splitlines()
     except OSError:
-        return False
+        return "idle"
     for raw in reversed(lines):
         if not raw.strip():
             continue
@@ -464,17 +464,29 @@ def _agy_transcript_busy(session_id):
             continue
         kind = entry.get("type")
         if kind == "USER_INPUT":
-            return True
+            return "busy"
         if kind == "PLANNER_RESPONSE":
-            return entry.get("status") != "DONE"
-        return False
-    return False
+            if entry.get("status") != "DONE":
+                return "busy"
+            tool_calls = entry.get("tool_calls") or entry.get("toolCalls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    name = (tc.get("name") or "").lower() if isinstance(tc, dict) else ""
+                    if "question" in name or "askuser" in name or "ask_user" in name:
+                        return "waiting"
+            return "idle"
+        return "idle"
+    return "idle"
+
+
+def _agy_transcript_busy(session_id):
+    return _agy_transcript_state(session_id) == "busy"
 
 
 def agy_state(started_at, last_output_at, explicit_session=None):
-    """Infer idle/busy for an rcc-wrapped agy terminal without false positives from TUI redraws."""
+    """Infer idle/busy/waiting for an rcc-wrapped agy terminal without false positives."""
     if explicit_session:
-        return ("busy" if _agy_transcript_busy(explicit_session) else "idle"), explicit_session
+        return _agy_transcript_state(explicit_session), explicit_session
     return "idle", None
 
 
