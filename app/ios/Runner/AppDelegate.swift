@@ -89,5 +89,46 @@ import flutter_local_notifications
           DispatchQueue.main.async { result(nil) }
         }
       }
+    FlutterMethodChannel(name: "rc.clipboard", binaryMessenger: registrar.messenger())
+      .setMethodCallHandler { call, result in
+        switch call.method {
+        case "hasImage":
+          result(UIPasteboard.general.hasImages)
+        case "readImage":
+          guard let image = UIPasteboard.general.image else {
+            result(nil)
+            return
+          }
+          let maxDim: CGFloat = 2048
+          let pixelWidth = image.size.width * image.scale
+          let pixelHeight = image.size.height * image.scale
+          let largest = max(pixelWidth, pixelHeight)
+          let targetImage: UIImage
+          if largest > maxDim, largest > 0 {
+            let scale = maxDim / largest
+            let newSize = CGSize(
+              width: max(1, floor(pixelWidth * scale)),
+              height: max(1, floor(pixelHeight * scale))
+            )
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
+            targetImage = renderer.image { _ in
+              image.draw(in: CGRect(origin: .zero, size: newSize))
+            }
+          } else {
+            targetImage = image
+          }
+          if let jpg = targetImage.jpegData(compressionQuality: 0.85) {
+            result(["bytes": FlutterStandardTypedData(bytes: jpg), "filename": "clipboard.jpg", "mimeType": "image/jpeg"])
+          } else if let png = targetImage.pngData() {
+            result(["bytes": FlutterStandardTypedData(bytes: png), "filename": "clipboard.png", "mimeType": "image/png"])
+          } else {
+            result(nil)
+          }
+        default:
+          result(FlutterMethodNotImplemented)
+        }
+      }
   }
 }

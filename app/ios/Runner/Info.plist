@@ -37,6 +37,10 @@
 	<string>Chọn ảnh để gửi cho agent phân tích.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Chụp ảnh để gửi cho agent phân tích.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Dùng micro để nhập prompt bằng giọng nói ngay trên thiết bị.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Chuyển giọng nói thành văn bản ngay trên thiết bị để nhập prompt cho agent.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Dùng để giữ kết nối tới server khi app chạy nền, không lưu hay gửi vị trí của bạn.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
