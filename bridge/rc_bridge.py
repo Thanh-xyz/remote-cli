@@ -1050,6 +1050,225 @@ def permission_is_question(tool, tool_input):
     return re.search(r"question|askuser|ask_user", " ".join(fields).lower()) is not None
 
 
+def _normalize_question_options(raw_options):
+    options = []
+    if not isinstance(raw_options, list):
+        return options
+    for opt in raw_options:
+        if isinstance(opt, str):
+            text = opt.strip()
+            if text:
+                options.append({"label": text, "description": ""})
+        elif isinstance(opt, dict):
+            label = opt.get("label") or opt.get("title") or opt.get("name")
+            if not isinstance(label, str) or not label.strip():
+                value = opt.get("value")
+                label = str(value).strip() if value is not None else ""
+            else:
+                label = label.strip()
+            if label:
+                desc = opt.get("description")
+                options.append({"label": label, "description": desc.strip() if isinstance(desc, str) else ""})
+    return options
+
+
+def extract_bridge_questions(tool, tool_input, acp_options=None):
+    """Extract normalized QuestionInfo list for Claude AskUserQuestion and Antigravity choices."""
+    raw_questions = None
+    for source in (tool_input, tool_input.get("input") if isinstance(tool_input, dict) else None):
+        if not isinstance(source, dict):
+            continue
+        candidate = source.get("questions")
+        if isinstance(candidate, str) and candidate.strip().startswith("["):
+            try:
+                candidate = json.loads(candidate)
+            except ValueError:
+                candidate = None
+        if isinstance(candidate, list) and candidate:
+            raw_questions = candidate
+            break
+    if raw_questions and (permission_is_question(tool, tool_input) or raw_questions):
+        normalized = []
+        for item in raw_questions:
+            if not isinstance(item, dict):
+                continue
+            prompt = item.get("question") or item.get("prompt") or item.get("title") or ""
+            if not isinstance(prompt, str) or not prompt.strip():
+                continue
+            header = item.get("header") if isinstance(item.get("header"), str) else ""
+            opts = _normalize_question_options(item.get("options") or item.get("choices"))
+            multiple = bool(item.get("multiSelect") or item.get("is_multi_select") or item.get("multiple"))
+            normalized.append({
+                "header": header.strip(),
+                "question": prompt.strip(),
+                "options": opts,
+                "multiple": multiple,
+                "custom": item.get("custom", True) is not False,
+            })
+        if normalized:
+            return normalized
+    if isinstance(acp_options, list) and acp_options:
+        standard_kinds = {"allow_once", "allow_always", "reject_once", "reject_always"}
+        custom_opts = []
+        non_reject = []
+        for opt in acp_options:
+            if not isinstance(opt, dict) or not isinstance(opt.get("optionId"), str):
+                continue
+            kind = opt.get("kind")
+            name = (opt.get("name") or opt.get("label") or opt.get("title") or opt["optionId"]).strip()
+            desc = opt.get("description") if isinstance(opt.get("description"), str) else ""
+            entry = {"label": name, "description": desc.strip(), "optionId": opt["optionId"], "kind": kind}
+            if kind not in standard_kinds:
+                custom_opts.append(entry)
+            if kind not in ("reject_once", "reject_always"):
+                non_reject.append(entry)
+        chosen = custom_opts if custom_opts else (non_reject if len(non_reject) > 2 else [])
+        if chosen:
+            title = tool if isinstance(tool, str) and tool.strip() else "Chọn một lựa chọn"
+            return [{
+                "header": "",
+                "question": title,
+                "options": [{"label": e["label"], "description": e["description"]} for e in chosen],
+                "multiple": False,
+                "custom": False,
+            }]
+    return []
+
+
+def detect_pending_terminal_question(backend, native_id, home, claude_path=None):
+    """Detect an unanswered ask_question / AskUserQuestion card in a live terminal transcript.
+
+    Returns (request_id, questions_list) or None when no question is currently awaiting reply.
+    """
+    if backend == "antigravity" and isinstance(native_id, str) and native_id:
+        path = Path(home) / ".gemini" / "antigravity-cli" / "brain" / native_id / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            size = path.stat().st_size
+            if size <= 0:
+                return None
+            with path.open("rb") as stream:
+                stream.seek(max(0, size - 65536))
+                lines = stream.read().splitlines()
+        except OSError:
+            return None
+        last = None
+        for raw in reversed(lines):
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                last = entry
+                break
+        if not last or last.get("type") != "PLANNER_RESPONSE":
+            return None
+        tool_calls = last.get("tool_calls") or last.get("toolCalls")
+        if not isinstance(tool_calls, list):
+            return None
+        for tc in reversed(tool_calls):
+            if not isinstance(tc, dict):
+                continue
+            name = tc.get("name") or ""
+            if not permission_is_question(name, tc.get("args")):
+                continue
+            questions = extract_bridge_questions(name, tc.get("args") or {})
+            if questions:
+                step = last.get("step_index", "0")
+                return f"tq:antigravity:{native_id}:{step}", questions
+        return None
+    if backend == "claude" and claude_path:
+        path = Path(claude_path)
+        try:
+            size = path.stat().st_size
+            if size <= 0:
+                return None
+            with path.open("rb") as stream:
+                stream.seek(max(0, size - 65536))
+                lines = stream.read().splitlines()
+        except OSError:
+            return None
+        answered_ids = set()
+        for raw in reversed(lines):
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in reversed(content):
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "tool_result" and isinstance(block.get("tool_use_id"), str):
+                    answered_ids.add(block["tool_use_id"])
+                elif btype == "tool_use":
+                    name = block.get("name") or ""
+                    tid = block.get("id") or "0"
+                    if tid in answered_ids:
+                        continue
+                    if permission_is_question(name, block.get("input")):
+                        questions = extract_bridge_questions(name, block.get("input") or {})
+                        if questions:
+                            return f"tq:claude:{native_id}:{tid}", questions
+                    return None
+        return None
+    return None
+
+
+def build_terminal_card_steps(questions, decision, answers=None):
+    """Build rcc answer_card keystroke steps for an interactive terminal choice menu."""
+    if decision == "reject":
+        return ["esc"]
+    steps = []
+    answers = answers or []
+    for index, q in enumerate(questions or []):
+        ans = answers[index] if index < len(answers) else []
+        opts = [o.get("label", "") for o in (q.get("options") or []) if isinstance(o, dict)]
+        if not ans:
+            steps.append("enter")
+            continue
+        if q.get("multiple"):
+            selected_indices = set()
+            custom_values = []
+            for value in ans:
+                if value in opts:
+                    selected_indices.add(opts.index(value))
+                else:
+                    custom_values.append(value)
+            pos = 0
+            for idx in sorted(selected_indices):
+                steps.extend(["down"] * (idx - pos))
+                steps.append("space")
+                pos = idx
+            if custom_values:
+                steps.extend(["down"] * (len(opts) - pos))
+                steps.append("enter")
+                steps.append({"text": ", ".join(custom_values)})
+                steps.append("enter")
+            else:
+                steps.append("enter")
+        else:
+            choice = ans[0]
+            if choice in opts:
+                idx = opts.index(choice)
+                steps.extend(["down"] * idx)
+                steps.append("enter")
+            else:
+                steps.extend(["down"] * len(opts))
+                steps.append("enter")
+                steps.append({"text": choice})
+                steps.append("enter")
+    return steps or ["enter"]
+
+
 def permission_is_denied(tool_input):
     for source in (tool_input, tool_input.get("input") if isinstance(tool_input, dict) else None):
         if isinstance(source, dict) and any(
@@ -9559,6 +9778,11 @@ class LiveSessionWatcher:
             if runtime is not None and (runtime.status == "busy" or runtime.stopping):
                 return
         self.bridge.bus.emit("message.refresh", sid, {"source": source}, backend)
+        if backend in ("antigravity", "claude"):
+            try:
+                self.bridge.sync_terminal_question(backend, sid)
+            except Exception:
+                pass
 
     def _emit(self, backend, sid, value, fingerprint, emit_refresh=False):
         key = self._key(backend, sid)
@@ -18134,7 +18358,99 @@ class Bridge:
             self.log.info("permissions.automation approved=%d", approved)
         return approved
 
+    def sync_terminal_question(self, backend, sid):
+        """Sync any pending live-terminal ask_question / AskUserQuestion into self.pending."""
+        if backend not in ("antigravity", "claude"):
+            return
+        try:
+            session = self.session(sid, check_recovery=False)
+        except Exception:
+            return
+        terminal = self.terminal_queue.find(session)
+        found = None
+        if terminal is not None:
+            if backend == "antigravity":
+                native = self.agy.conversation(session["id"])
+                found = detect_pending_terminal_question("antigravity", native, self.home)
+            elif backend == "claude":
+                native = session["id"]
+                claude_path = None
+                try:
+                    claude_path = self.claude_session_path(session)
+                except Exception:
+                    claude_path = None
+                if claude_path:
+                    found = detect_pending_terminal_question("claude", native, self.home, claude_path=claude_path)
+        prefix = f"tq:{backend}:"
+        to_emit_added = None
+        to_emit_resolved = []
+        with self.lock:
+            existing_ids = [
+                pid for pid, item in self.pending.items()
+                if item.get("terminalQuestion") and item["request"]["sessionId"] == session["id"]
+                and pid.startswith(prefix)
+            ]
+            if found is None:
+                for pid in existing_ids:
+                    item = self.pending.pop(pid, None)
+                    if item is not None:
+                        to_emit_resolved.append((item["request"]["sessionId"], pid, backend))
+            else:
+                req_id, questions = found
+                for pid in existing_ids:
+                    if pid != req_id:
+                        item = self.pending.pop(pid, None)
+                        if item is not None:
+                            to_emit_resolved.append((item["request"]["sessionId"], pid, backend))
+                if req_id not in self.pending:
+                    req = {
+                        "id": req_id,
+                        "backend": backend,
+                        "sessionId": session["id"],
+                        "tool": "ask_question" if backend == "antigravity" else "AskUserQuestion",
+                        "input": {"questions": questions},
+                        "questions": questions,
+                        "createdAt": now(),
+                    }
+                    self.explain_permission(req)
+                    self.pending[req_id] = {
+                        "request": req,
+                        "ready": threading.Event(),
+                        "terminalQuestion": True,
+                    }
+                    to_emit_added = req
+        for r_sid, r_id, r_backend in to_emit_resolved:
+            self.bus.emit("permission.resolved", r_sid, {"id": r_id, "decision": "once"}, r_backend)
+        if to_emit_added is not None:
+            self.bus.emit("permission.requested", to_emit_added["sessionId"], to_emit_added, backend)
+
+    def sync_active_terminal_questions(self):
+        """Probe all currently attached rcc terminals for pending interactive choice cards."""
+        try:
+            terminals = self.terminal_queue.terminals()
+        except Exception:
+            return
+        for terminal in terminals:
+            t_backend = terminal.get("backend")
+            if t_backend not in ("agy", "claude"):
+                continue
+            try:
+                status = self.terminal_queue.call(terminal["socket"], op="status")
+            except (OSError, ValueError):
+                continue
+            if not status.get("ok") or not status.get("session"):
+                continue
+            native = status["session"]
+            if t_backend == "agy":
+                self.sync_terminal_question("antigravity", f"agy:{native}")
+            elif t_backend == "claude":
+                self.sync_terminal_question("claude", native)
+
     def permissions(self):
+        try:
+            self.sync_active_terminal_questions()
+        except Exception:
+            pass
         with self.lock:
             return [self.explain_permission(value["request"]) for value in self.pending.values()]
 
@@ -18289,28 +18605,73 @@ class Bridge:
         decision = body.get("decision")
         if decision not in ("once", "always", "reject") or ("message" in body and not isinstance(body["message"], str)):
             raise ApiError(400, "invalid_decision", "Quyết định quyền không hợp lệ.")
+        answers = body.get("answers")
+        if answers is not None:
+            if (not isinstance(answers, list) or
+                    not all(isinstance(row, list) and all(isinstance(v, str) for v in row) for row in answers)):
+                raise ApiError(400, "invalid_answers", "Câu trả lời không hợp lệ.")
+        option_id = body.get("optionId")
+        if option_id is not None and not isinstance(option_id, str):
+            raise ApiError(400, "invalid_option", "Lựa chọn không hợp lệ.")
         with self.lock:
             pending = self.pending.get(request_id)
             if pending is None:
                 raise ApiError(404, "permission_not_found", "Yêu cầu quyền đã kết thúc.")
-            self._resolve(pending, decision, body.get("message"))
+            self._resolve(pending, decision, body.get("message"), answers=answers, option_id=option_id)
         return {"ok": True}
 
-    def _resolve(self, pending, decision, message=None, cancelled=False, require_write=True):
+    def _resolve(self, pending, decision, message=None, cancelled=False, require_write=True,
+                 answers=None, option_id=None):
         request = pending["request"]
-        if "codexId" in pending:
+        if pending.get("terminalQuestion"):
+            if not cancelled:
+                session = self.session(request["sessionId"], check_recovery=False)
+                terminal = self.terminal_queue.find(session)
+                if terminal is None:
+                    raise ApiError(409, "terminal_not_found", "Không tìm thấy cửa sổ terminal rcc để gửi lựa chọn.")
+                steps = build_terminal_card_steps(request.get("questions"), decision, answers=answers)
+                try:
+                    resp = self.terminal_queue.call(terminal[0], op="answer_card", steps=steps)
+                except (OSError, ValueError):
+                    raise ApiError(502, "terminal_send_failed", "Không gửi được lựa chọn tới terminal rcc.")
+                if not resp.get("ok"):
+                    raise ApiError(409, resp.get("error", "terminal_send_failed"),
+                                   "Terminal rcc chưa hỗ trợ gửi lựa chọn — hãy mở lại phiên agy/claude mới trên PC.")
+        elif "codexId" in pending:
             self.codex.reply(pending, decision, cancelled, require_write=require_write)
         elif "options" in pending:
-            option_id = pending["options"].get(decision)
-            if decision != "reject" and option_id is None:
+            chosen_id = None
+            if decision != "reject" and not cancelled:
+                if option_id and option_id in pending.get("raw_option_ids", ()):
+                    chosen_id = option_id
+                elif answers and answers[0]:
+                    label = answers[0][0]
+                    chosen_id = pending.get("option_by_label", {}).get(label)
+                if chosen_id is None:
+                    chosen_id = pending["options"].get(decision)
+            else:
+                chosen_id = pending["options"].get("reject")
+            if decision != "reject" and chosen_id is None:
                 raise ApiError(400, "agy_permission_option_unavailable", "Antigravity không cung cấp lựa chọn quyền này.")
-            pending["decision"] = {"outcome": {"outcome": "cancelled"}} if cancelled or option_id is None else {
-                "outcome": {"outcome": "selected", "optionId": option_id}}
+            pending["decision"] = {"outcome": {"outcome": "cancelled"}} if cancelled or chosen_id is None else {
+                "outcome": {"outcome": "selected", "optionId": chosen_id}}
         else:
             if decision == "always":
                 self.always.add(pending["rule"])
-            pending["decision"] = {"behavior": "deny", "message": message or "Người dùng từ chối quyền."} if decision == "reject" else {
-                "behavior": "allow", "updatedInput": request["input"]}
+            if decision == "reject":
+                pending["decision"] = {"behavior": "deny", "message": message or "Người dùng từ chối quyền."}
+            else:
+                updated_input = dict(request["input"]) if isinstance(request.get("input"), dict) else {}
+                questions = request.get("questions")
+                if answers is not None and isinstance(questions, list) and questions:
+                    answer_map = {}
+                    for index, q in enumerate(questions):
+                        if index < len(answers) and isinstance(q, dict):
+                            q_text = q.get("question")
+                            if isinstance(q_text, str) and q_text:
+                                answer_map[q_text] = ", ".join(answers[index])
+                    updated_input["answers"] = answer_map
+                pending["decision"] = {"behavior": "allow", "updatedInput": updated_input}
         self.pending.pop(request["id"], None)
         self.bus.emit("permission.resolved", request["sessionId"],
                       {"id": request["id"], "decision": decision}, request["backend"])
@@ -18329,11 +18690,18 @@ class Bridge:
         if not isinstance(call, dict) or not isinstance(options, list):
             return denied
         mapping = {}
+        raw_option_ids = set()
+        option_by_label = {}
         for option in options:
             if isinstance(option, dict) and isinstance(option.get("optionId"), str):
+                oid = option["optionId"]
+                raw_option_ids.add(oid)
+                label = (option.get("name") or option.get("label") or option.get("title") or oid).strip()
+                if label and label not in option_by_label:
+                    option_by_label[label] = oid
                 decision = {"allow_once": "once", "allow_always": "always", "reject_once": "reject"}.get(option.get("kind"))
                 if decision:
-                    mapping[decision] = option["optionId"]
+                    mapping[decision] = oid
         with self.lock:
             if self.closed.is_set() or runtime.stopping or runtime.status != "busy":
                 return denied
@@ -18345,14 +18713,24 @@ class Bridge:
                        "input": tool_input if isinstance(tool_input, dict) else {"value": tool_input}, "createdAt": now()}
             if isinstance(call.get("toolCallId"), str):
                 request["toolUseId"] = call["toolCallId"]
-            if (self.automation_allows(runtime.sid, "antigravity", request["tool"], request["input"]) and
+            questions = extract_bridge_questions(request["tool"], request["input"], acp_options=options)
+            if questions:
+                request["questions"] = questions
+            if (not questions and
+                    self.automation_allows(runtime.sid, "antigravity", request["tool"], request["input"]) and
                     "once" in mapping):
                 self.record_automatic_permission(request)
                 return {"outcome": {"outcome": "selected", "optionId": mapping["once"]}}
-            if "once" not in mapping:
+            if "once" not in mapping and not questions:
                 request["input"]["supportedReplies"] = list(mapping)
             self.explain_permission(request)
-            pending = {"request": request, "ready": threading.Event(), "options": mapping}
+            pending = {
+                "request": request,
+                "ready": threading.Event(),
+                "options": mapping,
+                "raw_option_ids": raw_option_ids,
+                "option_by_label": option_by_label,
+            }
             self.pending[request["id"]] = pending
             self.bus.emit("permission.requested", runtime.sid, request, "antigravity")
         deadline = time.monotonic() + self.permission_seconds
@@ -18388,6 +18766,9 @@ class Bridge:
                        "tool": tool, "input": tool_input, "createdAt": now()}
             if isinstance(arguments.get("tool_use_id"), str):
                 request["toolUseId"] = arguments["tool_use_id"]
+            questions = extract_bridge_questions(tool, tool_input)
+            if questions:
+                request["questions"] = questions
             self.explain_permission(request)
             pending = {"request": request, "ready": threading.Event(), "rule": rule}
             self.pending[request["id"]] = pending

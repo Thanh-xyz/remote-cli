@@ -931,11 +931,16 @@ class RcBridgeClient {
     String id,
     BridgePermissionDecision decision, {
     String? message,
+    List<List<String>>? answers,
   }) async {
     await request(
       'POST',
       '/permissions/${Uri.encodeComponent(id)}/reply',
-      body: {'decision': decision.name, 'message': ?message},
+      body: {
+        'decision': decision.name,
+        'message': ?message,
+        'answers': ?answers,
+      },
     );
   }
 
