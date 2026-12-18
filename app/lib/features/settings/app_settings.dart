@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../../core/notify/notification_intent.dart';
+import '../../core/speech/speech_service.dart';
 
 class AppSettings {
   static const currentNotificationDefaultsVersion = 2;
@@ -17,6 +18,8 @@ class AppSettings {
     this.autoStopStaleLanes = true,
     this.staleLaneThresholdMinutes = 60,
     this.notificationDefaultsVersion = currentNotificationDefaultsVersion,
+    this.speechLocale = defaultSpeechLocale,
+    this.speechSilenceSeconds = defaultSpeechSilenceSeconds,
   });
 
   final Set<NotificationKind> disabledKinds;
@@ -30,6 +33,8 @@ class AppSettings {
   final bool autoStopStaleLanes;
   final int staleLaneThresholdMinutes;
   final int notificationDefaultsVersion;
+  final String speechLocale;
+  final int speechSilenceSeconds;
 
   bool get needsNotificationDefaultsMigration =>
       notificationDefaultsVersion < currentNotificationDefaultsVersion;
@@ -65,6 +70,8 @@ class AppSettings {
     bool? autoStopStaleLanes,
     int? staleLaneThresholdMinutes,
     int? notificationDefaultsVersion,
+    String? speechLocale,
+    int? speechSilenceSeconds,
   }) => AppSettings(
     disabledKinds: disabledKinds ?? this.disabledKinds,
     serverDisabledKinds: serverDisabledKinds ?? this.serverDisabledKinds,
@@ -81,6 +88,8 @@ class AppSettings {
         staleLaneThresholdMinutes ?? this.staleLaneThresholdMinutes,
     notificationDefaultsVersion:
         notificationDefaultsVersion ?? this.notificationDefaultsVersion,
+    speechLocale: speechLocale ?? this.speechLocale,
+    speechSilenceSeconds: speechSilenceSeconds ?? this.speechSilenceSeconds,
   );
 
   String encode() => jsonEncode({
@@ -96,6 +105,8 @@ class AppSettings {
     'autoStopStaleLanes': autoStopStaleLanes,
     'staleLaneThresholdMinutes': staleLaneThresholdMinutes,
     'notificationDefaultsVersion': notificationDefaultsVersion,
+    'speechLocale': speechLocale,
+    'speechSilenceSeconds': speechSilenceSeconds,
   });
 
   factory AppSettings.decode(String encoded) {
@@ -129,6 +140,16 @@ class AppSettings {
       lastConnectedServerIds: json['lastConnectedServerIds'] is List
           ? (json['lastConnectedServerIds'] as List).whereType<String>().toSet()
           : const {},
+      speechLocale:
+          supportedSpeechLocales.contains(json['speechLocale'])
+          ? json['speechLocale'] as String
+          : defaultSpeechLocale,
+      speechSilenceSeconds: json['speechSilenceSeconds'] is int
+          ? (json['speechSilenceSeconds'] as int).clamp(
+              minSpeechSilenceSeconds,
+              maxSpeechSilenceSeconds,
+            )
+          : defaultSpeechSilenceSeconds,
     );
   }
 }

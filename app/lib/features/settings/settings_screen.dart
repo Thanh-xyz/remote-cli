@@ -189,6 +189,73 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ],
       ),
       GroupedSection(
+        title: 'Nhập giọng nói',
+        footer: const Text(
+          'Nhận dạng giọng nói trực tiếp trên máy (Apple Speech / Android SpeechRecognizer), không lưu hay gửi âm thanh qua server.',
+        ),
+        children: [
+          _value(
+            'speech-locale',
+            'Ngôn ngữ nhận dạng',
+            settings.speechLocale == 'en-US'
+                ? 'English (en-US)'
+                : 'Tiếng Việt (vi-VN)',
+            () async {
+              final value = await showCupertinoModalPopup<String>(
+                context: context,
+                builder: (context) => CupertinoActionSheet(
+                  title: const Text('Ngôn ngữ nhận dạng'),
+                  actions: [
+                    CupertinoActionSheetAction(
+                      onPressed: () => Navigator.pop(context, 'vi-VN'),
+                      child: const Text('Tiếng Việt (vi-VN)'),
+                    ),
+                    CupertinoActionSheetAction(
+                      onPressed: () => Navigator.pop(context, 'en-US'),
+                      child: const Text('English (en-US)'),
+                    ),
+                  ],
+                  cancelButton: CupertinoActionSheetAction(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Huỷ'),
+                  ),
+                ),
+              );
+              if (mounted && value != null) {
+                await _save(() => controller.setSpeechLocale(value));
+              }
+            },
+          ),
+          _value(
+            'speech-silence-seconds',
+            'Tự dừng sau im lặng',
+            '${settings.speechSilenceSeconds} giây',
+            () async {
+              final value = await showCupertinoModalPopup<int>(
+                context: context,
+                builder: (context) => CupertinoActionSheet(
+                  title: const Text('Tự dừng sau im lặng'),
+                  actions: [
+                    for (var sec = 2; sec <= 10; sec++)
+                      CupertinoActionSheetAction(
+                        onPressed: () => Navigator.pop(context, sec),
+                        child: Text('$sec giây'),
+                      ),
+                  ],
+                  cancelButton: CupertinoActionSheetAction(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Huỷ'),
+                  ),
+                ),
+              );
+              if (mounted && value != null) {
+                await _save(() => controller.setSpeechSilenceSeconds(value));
+              }
+            },
+          ),
+        ],
+      ),
+      GroupedSection(
         title: 'Thông báo',
         footer: const Text(
           'Mặc định báo khi có lane mới, agent cần bạn, xong việc hoặc chuyển lane. Nếu bật tiến độ, mỗi lane có một thông báo im lặng, cập nhật tối đa mỗi 30 giây.',

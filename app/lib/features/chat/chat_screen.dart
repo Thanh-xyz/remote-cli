@@ -6,9 +6,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:geolocator/geolocator.dart' show Geolocator;
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart' show XFile;
 
+import '../../core/clipboard/clipboard_image_service.dart';
 import '../../core/connection/connection_manager.dart';
 import '../../core/agents/cli_logo.dart';
 import '../../core/agents/agent_backend_id.dart';
@@ -30,12 +32,15 @@ import '../../core/opencode/chat_models.dart';
 import '../../core/opencode/opencode_client.dart' show ContextCompactionOutcome;
 import '../../core/preview/port_parser.dart';
 import '../../core/preview/port_preview_manager.dart';
+import '../../core/speech/speech_service.dart';
+import '../../core/speech/speech_transcript.dart';
 import '../../core/storage/chat_image_store.dart';
 import '../../core/opencode/semver.dart';
 import '../../ui/theme/ios_theme.dart';
 import '../../ui/shell/session_selection.dart';
 import '../servers/server_repository.dart';
 import '../servers/cli_login_steps.dart';
+import '../settings/settings_controller.dart';
 import '../lanes/lane_state.dart';
 import '../lanes/bridge_keychain_warning.dart';
 import '../lanes/lanes_controller.dart';
@@ -57,6 +62,8 @@ import 'worker_task_card.dart';
 import 'chat_commands.dart';
 import 'chat_controller.dart';
 import 'chat_image_picker.dart';
+import 'image_markup_screen.dart';
+import 'voice_listening_bar.dart';
 import 'agent_timeline.dart';
 import 'chat_controls.dart';
 import 'chat_state.dart';
@@ -178,6 +185,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   String? _lastScannedMessageId;
   int _lastScannedPartCount = 0;
   late final PortPreviewManager _portPreview;
+  late final SpeechSessionController _speech;
   final _requestKeys = <String, GlobalKey>{};
   List<ChatMessage>? _timestampMessages;
   int? _timestampToken;
@@ -208,6 +216,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       });
     }
     _portPreview = ref.read(portPreviewProvider(widget.serverId).notifier);
+    _speech = SpeechSessionController(ref.read(speechEngineProvider));
+    _speech.addListener(_onSpeechChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _portPreview.addWatcher();
     });
@@ -225,12 +235,86 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 
   @override
   void dispose() {
+    _speech.removeListener(_onSpeechChanged);
+    _speech.dispose();
     _portPreview.removeWatcher();
     _text.dispose();
     _clock?.cancel();
     _scroll.dispose();
     _inputFocus.dispose();
     super.dispose();
+  }
+
+  void _onSpeechChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  void _applySpeechResult(TextInsertionResult result) {
+    if (!mounted) return;
+    _text.value = TextEditingValue(
+      text: result.text,
+      selection: TextSelection.collapsed(
+        offset: result.cursorOffset.clamp(0, result.text.length),
+      ),
+    );
+    ref.read(chatPreferencesProvider(_key).notifier).draft(result.text);
+    setState(() {});
+  }
+
+  Future<void> _toggleVoice() async {
+    if (_speech.state.isListening) {
+      await _speech.stop();
+      return;
+    }
+    if (_speech.state.permissionDenied) {
+      await _showSpeechPermissionGuide();
+      return;
+    }
+    final settings = ref.read(settingsControllerProvider).asData?.value;
+    final locale = settings?.speechLocale ?? defaultSpeechLocale;
+    final silenceSeconds =
+        settings?.speechSilenceSeconds ?? defaultSpeechSilenceSeconds;
+    final selection = _text.selection;
+    final ok = await _speech.start(
+      localeId: locale,
+      silenceTimeout: Duration(seconds: silenceSeconds),
+      initialText: _text.text,
+      selectionStart: selection.isValid ? selection.baseOffset : _text.text.length,
+      selectionEnd: selection.isValid ? selection.extentOffset : _text.text.length,
+      onTextChanged: _applySpeechResult,
+      onCancelled: _applySpeechResult,
+    );
+    if (!ok && mounted && _speech.state.permissionDenied) {
+      await _showSpeechPermissionGuide();
+    }
+  }
+
+  Future<void> _showSpeechPermissionGuide() async {
+    await showCupertinoDialog<void>(
+      context: context,
+      builder: (dialogContext) => CupertinoAlertDialog(
+        title: const Text('Cần quyền micro và nhận dạng giọng nói'),
+        content: const Text(
+          'Hãy bật quyền Micro và Nhận dạng giọng nói cho Remote CLI trong Cài đặt của điện thoại để nhập bằng giọng nói.',
+        ),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Đóng'),
+          ),
+          CupertinoDialogAction(
+            isDefaultAction: true,
+            onPressed: () {
+              Navigator.pop(dialogContext);
+              _speech.clearPermissionDenied();
+              unawaited(Geolocator.openAppSettings());
+            },
+            child: const Text('Mở Cài đặt'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _onScroll() {
@@ -529,6 +613,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 
   Future<void> _pickImages() async {
+    final hasClipboardImage = await ref
+        .read(clipboardImageServiceProvider)
+        .hasImage();
+    if (!mounted) return;
     final source = await showCupertinoModalPopup<_ImagePickSource>(
       context: context,
       builder: (context) => CupertinoActionSheet(
@@ -542,6 +630,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             onPressed: () => Navigator.pop(context, _ImagePickSource.camera),
             child: const Text('Chụp ảnh'),
           ),
+          CupertinoActionSheetAction(
+            key: const ValueKey('attach-paste-image'),
+            onPressed: hasClipboardImage
+                ? () => Navigator.pop(context, _ImagePickSource.clipboard)
+                : () {},
+            child: Semantics(
+              enabled: hasClipboardImage,
+              child: Opacity(
+                opacity: hasClipboardImage ? 1.0 : 0.4,
+                child: const Text('Dán ảnh'),
+              ),
+            ),
+          ),
         ],
         cancelButton: CupertinoActionSheetAction(
           onPressed: () => Navigator.pop(context),
@@ -550,6 +651,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ),
     );
     if (source == null || !mounted) return;
+    if (source == _ImagePickSource.clipboard) {
+      if (!hasClipboardImage) return;
+      await _pasteClipboardImage();
+      return;
+    }
     setState(() => _pickingImage = true);
     try {
       final picker = ref.read(chatImagePickerProvider);
@@ -655,6 +761,90 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           .catchError((Object _) {}),
     );
     setState(() {});
+  }
+
+  Future<void> _pasteClipboardImage() async {
+    setState(() => _pickingImage = true);
+    try {
+      final clip = await ref.read(clipboardImageServiceProvider).readImage();
+      if (!mounted) return;
+      if (clip == null || clip.bytes.isEmpty) {
+        _showImageError('Clipboard không có ảnh hợp lệ.');
+        return;
+      }
+      final existing = ref.read(chatPreferencesProvider(_key)).attachments;
+      if (existing.length + 1 > maxChatImageCount) {
+        _showImageError('Có thể gửi tối đa $maxChatImageCount ảnh mỗi tin.');
+        return;
+      }
+      final claude = widget.lane.backend == AgentBackendId.claude;
+      final size = clip.bytes.length;
+      if (size > (claude ? maxClaudeImageBytes : maxChatImageBytes)) {
+        _showImageError(
+          claude
+              ? 'Claude Code chỉ nhận ảnh tối đa 5 MB mỗi ảnh.'
+              : 'Mỗi ảnh phải có dung lượng tối đa 20 MB.',
+        );
+        return;
+      }
+      final total = existing.fold<int>(0, (sum, img) => sum + img.sizeBytes) + size;
+      if (total > maxChatImageTotalBytes) {
+        _showImageError('Tổng dung lượng ảnh trong một tin tối đa 30 MB.');
+        return;
+      }
+      final store = ref.read(chatImageStoreProvider);
+      final path = await store.persist(clip.bytes, filename: clip.filename);
+      if (!mounted) return;
+      ref.read(chatPreferencesProvider(_key).notifier).attachments([
+        ...existing,
+        ChatImageAttachment(
+          localPath: path,
+          filename: clip.filename,
+          mimeType: clip.mimeType,
+          sizeBytes: size,
+        ),
+      ]);
+      setState(() {});
+    } catch (_) {
+      if (mounted) _showImageError('Không dán được ảnh từ clipboard.');
+    } finally {
+      if (mounted) setState(() => _pickingImage = false);
+    }
+  }
+
+  Future<void> _editImage(ChatImageAttachment attachment) async {
+    final annotated = await Navigator.of(context).push<Uint8List>(
+      CupertinoPageRoute<Uint8List>(
+        fullscreenDialog: true,
+        builder: (_) => ImageMarkupScreen(imagePath: attachment.localPath),
+      ),
+    );
+    if (annotated == null || annotated.isEmpty || !mounted) return;
+    try {
+      final store = ref.read(chatImageStoreProvider);
+      final baseName = attachment.filename.replaceAll(RegExp(r'\.[^.]+$'), '');
+      final nextName = '${baseName.isEmpty ? 'image' : baseName}_markup.png';
+      final newPath = await store.persist(annotated, filename: nextName);
+      if (!mounted) return;
+      final preferences = ref.read(chatPreferencesProvider(_key));
+      final updated = [
+        for (final image in preferences.attachments)
+          if (identical(image, attachment))
+            ChatImageAttachment(
+              localPath: newPath,
+              filename: nextName,
+              mimeType: 'image/png',
+              sizeBytes: annotated.length,
+            )
+          else
+            image,
+      ];
+      ref.read(chatPreferencesProvider(_key).notifier).attachments(updated);
+      unawaited(store.delete(attachment.localPath).catchError((Object _) {}));
+      setState(() {});
+    } catch (_) {
+      if (mounted) _showImageError('Không lưu được ảnh đã đánh dấu.');
+    }
   }
 
   bool _needsUpgrade(String? version) {
@@ -2160,6 +2350,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                               ),
                                             ),
                                           ),
+                                          Positioned(
+                                            bottom: 2,
+                                            left: 2,
+                                            child: CupertinoButton(
+                                              key: ValueKey(
+                                                'edit-image-$index',
+                                              ),
+                                              padding: const EdgeInsets.all(3),
+                                              minimumSize: const Size(26, 26),
+                                              color: Colors.black54,
+                                              borderRadius:
+                                                  BorderRadius.circular(13),
+                                              onPressed: () =>
+                                                  _editImage(image),
+                                              child: const Icon(
+                                                Icons.edit_rounded,
+                                                size: 14,
+                                                color: Colors.white,
+                                              ),
+                                            ),
+                                          ),
                                         ],
                                       ),
                                     );
@@ -2383,6 +2594,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   ),
                                 ),
                               ),
+                            if (_speech.state.isListening)
+                              VoiceListeningBar(
+                                state: _speech.state,
+                                onToggleLocale: () =>
+                                    unawaited(_speech.toggleLocale()),
+                                onCancel: () => unawaited(_speech.cancel()),
+                                onStop: () => unawaited(_speech.stop()),
+                              ),
                             Row(
                               crossAxisAlignment: CrossAxisAlignment.end,
                               children: [
@@ -2407,6 +2626,22 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                           _pickingImage
                                       ? null
                                       : _pickImages,
+                                ),
+                                ChatComposerButton(
+                                  key: const ValueKey('chat-voice-button'),
+                                  label: _speech.state.isListening
+                                      ? 'Dừng nhập giọng nói'
+                                      : 'Nhập bằng giọng nói',
+                                  icon: _speech.state.isListening
+                                      ? Icons.mic_rounded
+                                      : Icons.mic_none_rounded,
+                                  onPressed:
+                                      !capabilities.prompt ||
+                                          state.externalReadOnly ||
+                                          transferring ||
+                                          outgoing != null
+                                      ? null
+                                      : _toggleVoice,
                                 ),
                                 Expanded(
                                   child: TextField(
@@ -2605,7 +2840,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 }
 
-enum _ImagePickSource { gallery, camera }
+enum _ImagePickSource { gallery, camera, clipboard }
 
 class _ChatUpgradeBanner extends StatelessWidget {
   const _ChatUpgradeBanner({

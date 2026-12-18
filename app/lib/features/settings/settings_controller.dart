@@ -89,4 +89,13 @@ class SettingsController extends AsyncNotifier<AppSettings> {
   Future<void> markNotificationPermissionRequested() => _update(
     (current) => current.copyWith(notificationPermissionRequested: true),
   );
+
+  Future<void> setSpeechLocale(String locale) =>
+      _update((current) => current.copyWith(speechLocale: locale));
+
+  Future<void> setSpeechSilenceSeconds(int seconds) => _update(
+    (current) => current.copyWith(
+      speechSilenceSeconds: seconds.clamp(2, 10),
+    ),
+  );
 }
