@@ -93,7 +93,7 @@ typedef PreviewForwarderFactory =
     ConnectionForwarder Function(SshConnection ssh);
 
 final previewForwarderFactoryProvider = Provider<PreviewForwarderFactory>(
-  (ref) => (ssh) => ConnectionForwarder(ssh),
+  (ref) => (ssh) => ConnectionForwarder(ssh, raw: true),
 );
 
 /// Holds formatted preview error text to insert into a specific lane's chat input.

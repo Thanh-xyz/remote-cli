@@ -133,6 +133,13 @@ class DualSshConnection
     return channel;
   }
 
+  /// Direct unbuffered TCP forwarding for HTTP/1.1 keep-alive and WebSockets
+  /// (used by dev server port preview, bypassing HTTP replay buffering).
+  Future<SshForwardChannel> forwardRawLocal(String host, int port) {
+    if (_closed) throw const SocketException('SSH đã đóng.');
+    return _background.forwardLocal(host, port);
+  }
+
   @override
   Future<ExecResult> exec(
     String command, {

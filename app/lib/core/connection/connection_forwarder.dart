@@ -4,6 +4,7 @@ import 'dart:io';
 
 import '../ssh/local_forwarder.dart';
 import '../ssh/ssh_connector.dart';
+import 'dual_ssh_connection.dart';
 
 // Own both halves of each tunnel socket. EOF from either half must destroy the
 // channel: waiting for both halves leaves a hung server holding the other open.
@@ -12,11 +13,13 @@ class ConnectionForwarder implements PortForwarder {
     this._ssh, {
     this.channelTimeout = const Duration(seconds: 5),
     this.bind = ServerSocket.bind,
+    this.raw = false,
   });
 
   final SshConnection _ssh;
   final Duration channelTimeout;
   final Future<ServerSocket> Function(InternetAddress address, int port) bind;
+  final bool raw;
   final _connections = <_TunnelSocket>{};
   ServerSocket? _server;
   StreamSubscription<Socket>? _listener;
@@ -102,7 +105,11 @@ class ConnectionForwarder implements PortForwarder {
     );
     StreamSubscription<List<int>>? remote;
     try {
-      final opening = _ssh.forwardLocal(remoteHost, remotePort).then((
+      final ssh = _ssh;
+      final futureChannel = raw && ssh is DualSshConnection
+          ? ssh.forwardRawLocal(remoteHost, remotePort)
+          : ssh.forwardLocal(remoteHost, remotePort);
+      final opening = futureChannel.then((
         channel,
       ) {
         if (connection.closed || _closed) {
