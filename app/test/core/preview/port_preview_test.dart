@@ -39,9 +39,6 @@ class _FakeSsh implements SshConnection {
   }
 
   @override
-  Future<void> probe() async {}
-
-  @override
   Future<void> close() async {
     if (!_closed.isCompleted) _closed.complete();
   }
