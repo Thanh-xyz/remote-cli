@@ -342,7 +342,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   }
 
   bool get _bridgeSupportsAutomationRules {
-    final conn = ref.read(bridgeConnectionProvider(widget.serverId));
+    final conn = ref.read(bridgeTransportProvider(widget.serverId)).asData?.value;
     if (conn == null) return false;
     return conn.info.automationRules ||
         conn.info.backends.any(
@@ -354,7 +354,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     PermissionRequest request,
     String pattern,
   ) async {
-    final conn = ref.read(bridgeConnectionProvider(widget.serverId));
+    final conn = ref.read(bridgeTransportProvider(widget.serverId)).asData?.value;
     if (conn == null) return;
     await _perform(() async {
       await conn.client.createAutomationRule(

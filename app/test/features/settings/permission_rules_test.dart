@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:remote_cli/core/bridge/models.dart';
 import 'package:remote_cli/core/bridge/rc_bridge_client.dart';
 import 'package:remote_cli/core/opencode/chat_models.dart';
 import 'package:remote_cli/features/chat/permission_automation_policy.dart';
@@ -11,7 +10,7 @@ import 'package:remote_cli/features/settings/permission_rules_screen.dart';
 import 'package:remote_cli/ui/theme/ios_theme.dart';
 
 class _FakeRulesBridgeClient extends RcBridgeClient {
-  _FakeRulesBridgeClient() : super(baseUrl: 'http://127.0.0.1:1', password: '');
+  _FakeRulesBridgeClient() : super(baseUrl: Uri.parse('http://127.0.0.1:1'), password: '');
 
   List<BridgeAutomationRule> rules = [];
   List<BridgeAutomationPreset> presets = [
@@ -202,13 +201,13 @@ void main() {
     testWidgets('offers always-allow button with suggested pattern and saves edited pattern', (tester) async {
       String? savedPattern;
       final req = ExplainedPermissionRequest(
-        const PermissionRequest(
+        PermissionRequest(
           id: 'p1',
           sessionId: 's1',
           permission: 'Bash',
-          patterns: ['npm test -- --watch'],
-          metadata: {'command': 'npm test -- --watch'},
-          always: [],
+          patterns: const ['npm test -- --watch'],
+          metadata: const {'command': 'npm test -- --watch'},
+          always: const [],
         ),
         'yêu cầu truy cập — Auto access đang tắt cho session này',
       );
@@ -244,13 +243,13 @@ void main() {
 
     testWidgets('hides always-allow button for merge commands and when capability is absent', (tester) async {
       final mergeReq = ExplainedPermissionRequest(
-        const PermissionRequest(
+        PermissionRequest(
           id: 'p2',
           sessionId: 's1',
           permission: 'Bash',
-          patterns: ['git merge feature'],
-          metadata: {'command': 'git merge feature'},
-          always: [],
+          patterns: const ['git merge feature'],
+          metadata: const {'command': 'git merge feature'},
+          always: const [],
         ),
         'lệnh merge — Auto merge đang tắt',
       );
@@ -272,13 +271,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('p2-always-allow-rule')), findsNothing);
 
-      final normalReq = const PermissionRequest(
+      final normalReq = PermissionRequest(
         id: 'p3',
         sessionId: 's1',
         permission: 'Bash',
-        patterns: ['npm test'],
-        metadata: {'command': 'npm test'},
-        always: [],
+        patterns: const ['npm test'],
+        metadata: const {'command': 'npm test'},
+        always: const [],
       );
       await tester.pumpWidget(
         MaterialApp(

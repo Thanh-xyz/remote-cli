@@ -145,57 +145,6 @@ class _PermissionDetailsState extends State<_PermissionDetails> {
       ),
     );
   }
-
-  Future<void> _showAlwaysAllowDialog(
-    BuildContext context,
-    String initialPattern,
-  ) async {
-    final controller = TextEditingController(text: initialPattern);
-    final savedPattern = await showCupertinoDialog<String>(
-      context: context,
-      builder: (dialogContext) => CupertinoAlertDialog(
-        title: const Text('Luôn cho phép lệnh kiểu này'),
-        content: Padding(
-          padding: const EdgeInsets.only(top: 10),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                'Sửa mẫu tiền tố lệnh trước khi lưu. Luật sẽ áp dụng khi Auto access tắt và duyệt luôn yêu cầu này một lần.',
-                style: TextStyle(fontSize: 13),
-              ),
-              const SizedBox(height: 10),
-              CupertinoTextField(
-                key: const ValueKey('always-allow-pattern-input'),
-                controller: controller,
-                autofocus: true,
-                placeholder: 'Ví dụ: npm test',
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Huỷ'),
-          ),
-          CupertinoDialogAction(
-            key: const ValueKey('always-allow-pattern-save'),
-            isDefaultAction: true,
-            onPressed: () {
-              final value = controller.text.trim();
-              if (value.isEmpty) return;
-              Navigator.pop(dialogContext, value);
-            },
-            child: const Text('Lưu & duyệt'),
-          ),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (savedPattern == null || savedPattern.isEmpty) return;
-    await onAlwaysAllowCommand?.call(savedPattern);
-  }
 }
 
 /// The panel overlays the transcript so card changes never resize its viewport.

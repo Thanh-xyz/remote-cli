@@ -4,9 +4,9 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/bridge/models.dart';
 import '../../core/bridge/rc_bridge_client.dart';
 import '../../ui/theme/ios_theme.dart';
+import '../../ui/widgets/grouped_page.dart';
 import '../../ui/widgets/widgets.dart';
 import '../lanes/bridge_connection_provider.dart';
 
@@ -58,14 +58,14 @@ class _PermissionRulesScreenState extends ConsumerState<PermissionRulesScreen> {
 
   RcBridgeClient? get _client {
     if (widget.bridgeClientOverride != null) return widget.bridgeClientOverride;
-    return ref.read(bridgeConnectionProvider(widget.serverId))?.client;
+    return ref.read(bridgeTransportProvider(widget.serverId)).asData?.value?.client;
   }
 
   bool get _supportsRules {
     if (widget.supportsAutomationRulesOverride != null) {
       return widget.supportsAutomationRulesOverride!;
     }
-    final conn = ref.read(bridgeConnectionProvider(widget.serverId));
+    final conn = ref.read(bridgeTransportProvider(widget.serverId)).asData?.value;
     if (conn == null) return false;
     return conn.info.automationRules ||
         conn.info.backends.any(
@@ -336,7 +336,7 @@ class _PermissionRulesScreenState extends ConsumerState<PermissionRulesScreen> {
   Widget build(BuildContext context) {
     if (widget.bridgeClientOverride == null) {
       // Rebuild if bridge connection changes.
-      ref.watch(bridgeConnectionProvider(widget.serverId));
+      ref.watch(bridgeTransportProvider(widget.serverId));
     }
     final client = _client;
     final supported = _supportsRules;
