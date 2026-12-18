@@ -35,11 +35,17 @@ class CliLoginSteps extends ConsumerWidget {
         ? ref.watch(claudeAccountInfoProvider(serverId)).asData?.value ??
               const <BridgeAccount>[]
         : const <BridgeAccount>[];
+    final agyAccounts =
+        (backendId == null || backendId == AgentBackendId.antigravity)
+        ? ref.watch(antigravityAccountsProvider(serverId)).asData?.value ??
+              const <AntigravityAccount>[]
+        : const <AntigravityAccount>[];
     return Column(
       children: [
         for (final id in states.keys)
           if ((backendId == null || backendId == id) &&
               (id != AgentBackendId.claude || accounts.isEmpty) &&
+              (id != AgentBackendId.antigravity || agyAccounts.isEmpty) &&
               controller.flowFor(id) != null)
             CliLoginCard(
               key: ValueKey('login-flow-${id.name}'),
