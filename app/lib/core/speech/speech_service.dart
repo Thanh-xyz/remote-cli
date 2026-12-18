@@ -54,10 +54,10 @@ class PlatformSpeechEngine implements SpeechEngine {
     required void Function(String words, bool isFinal) onResult,
     required void Function(double level) onSoundLevel,
   }) => _speech.listen(
-    localeId: localeId,
     onResult: (res) => onResult(res.recognizedWords, res.finalResult),
     onSoundLevelChange: onSoundLevel,
     listenOptions: SpeechListenOptions(
+      localeId: localeId,
       onDevice: onDevice,
       listenMode: ListenMode.dictation,
       partialResults: true,

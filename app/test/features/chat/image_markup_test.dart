@@ -221,7 +221,7 @@ void main() {
     Widget buildApp(ProviderContainer container) => UncontrolledProviderScope(
       container: container,
       child: MaterialApp(
-        theme: iosLightTheme(),
+        theme: IosTheme.material(Brightness.light),
         home: ChatScreen(serverId: 'server', lane: chatLane),
       ),
     );
