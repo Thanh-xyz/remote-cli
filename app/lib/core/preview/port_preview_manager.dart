@@ -440,7 +440,7 @@ class PortPreviewManager extends Notifier<PortPreviewState>
     return map;
   }
 
-  /// Called when new agent output mentions localhost:<port>. Scans immediately
+  /// Called when new agent output mentions `localhost:<port>`. Scans immediately
   /// and retries up to 3 times every 3 seconds until the port is listening.
   void notifyMentionedPorts(Iterable<int> ports) {
     final candidates = ports
@@ -558,7 +558,7 @@ class PortPreviewManager extends Notifier<PortPreviewState>
     _mentionRetryTimer = null;
     await _closeAllForwarders();
     if (_disposed) return;
-    state = state.copyWith(tunnels: const {}, ports: const {});
+    state = state.copyWith(tunnels: const {}, ports: const []);
   }
 
   Future<void> _closeAllForwarders() async {

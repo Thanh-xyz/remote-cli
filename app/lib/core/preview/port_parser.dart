@@ -46,7 +46,7 @@ class ListeningPort {
 final _ssProcessPattern = RegExp(r'\(\("([^"]+)"\s*,\s*pid=(\d+)');
 final _ssAnyPidPattern = RegExp(r'pid=(\d+)');
 final _localUrlPattern = RegExp(
-  r'(?:https?://)?(?:\[::1\]|localhost|127\.0\.0\.1|0\.0\.0\.0):(\d+)(?=[/\s?#"'\''<>)\],;]|$)',
+  r'''(?:https?://)?(?:\[::1\]|localhost|127\.0\.0\.1|0\.0\.0\.0):(\d+)(?=[/\s?#"'<>)\],;]|$)''',
   caseSensitive: false,
 );
 

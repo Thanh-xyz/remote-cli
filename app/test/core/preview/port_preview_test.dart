@@ -39,7 +39,7 @@ class _FakeSsh implements SshConnection {
   }
 
   @override
-  Future<void> probe({Duration timeout = const Duration(seconds: 5)}) async {}
+  Future<void> probe() async {}
 
   @override
   Future<void> close() async {
