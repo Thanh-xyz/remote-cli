@@ -163,16 +163,73 @@ List<ListeningPort> parseLsofOutput(String stdout) {
   return results;
 }
 
-/// Filters out SSH (22), opencode, bridge, and external-only binds, and
-/// deduplicates ports (preferring entries with PID/process info and IPv4 over IPv6).
+/// Known non-dev-server processes (AI CLIs, IDEs, system daemons, databases)
+/// that should be excluded from automatic port discovery.
+const Set<String> ignoredPreviewProcesses = {
+  'agy',
+  'antigravity',
+  'antigravity-ide',
+  'claude',
+  'opencode',
+  'codex',
+  'ollama',
+  'sshd',
+  'cupsd',
+  'postgres',
+  'mysqld',
+  'mariadbd',
+  'mongod',
+  'redis-server',
+  'systemd-resolve',
+  'systemd-resolved',
+  'dnsmasq',
+  'tailscaled',
+  'dockerd',
+  'containerd',
+  'code',
+  'cursor',
+  'windsurf',
+};
+
+/// Well-known system/database ports excluded from automatic port discovery
+/// (users can still open any port manually via the custom port input).
+const Set<int> ignoredSystemPorts = {
+  22,
+  53,
+  631,
+  3306,
+  5432,
+  5433,
+  6379,
+  11434,
+  27017,
+  33060,
+};
+
+bool isIgnoredPreviewProcess(String? process) {
+  if (process == null) return false;
+  final name = process.trim().toLowerCase();
+  if (name.isEmpty) return false;
+  return ignoredPreviewProcesses.contains(name);
+}
+
+/// Filters out SSH (22), opencode, bridge, internal CLI/IDE/DB processes,
+/// well-known system/DB ports, and external-only binds, and deduplicates ports
+/// (preferring entries with PID/process info and IPv4 over IPv6).
 List<ListeningPort> filterListeningPorts(
   List<ListeningPort> ports, {
   Set<int> excludedPorts = const {22},
+  bool excludeInternalProcesses = true,
 }) {
   final byPort = <int, ListeningPort>{};
   for (final item in ports) {
     if (item.port < 1 || item.port > 65535) continue;
     if (excludedPorts.contains(item.port)) continue;
+    if (excludeInternalProcesses &&
+        (ignoredSystemPorts.contains(item.port) ||
+            isIgnoredPreviewProcess(item.process))) {
+      continue;
+    }
     if (!isLocalOrAnyBind(item.bindAddress)) continue;
     final existing = byPort[item.port];
     if (existing == null) {

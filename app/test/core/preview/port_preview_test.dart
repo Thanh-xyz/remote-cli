@@ -54,9 +54,12 @@ LISTEN 0 128 *:3000 *:*
 LISTEN 0 128 192.168.1.50:9000 0.0.0.0:* users:(("lan-only",pid=999,fd=3))
 LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=100,fd=3))
 LISTEN 0 512 127.0.0.1:4096 0.0.0.0:* users:(("opencode",pid=200,fd=7))
+LISTEN 0 4096 127.0.0.1:45363 0.0.0.0:* users:(("agy",pid=325547,fd=14))
+LISTEN 0 511 127.0.0.1:39683 0.0.0.0:* users:(("claude",pid=11053,fd=32))
+LISTEN 0 4096 127.0.0.1:5432 0.0.0.0:* users:(("postgres",pid=300,fd=5))
 ''';
       final parsed = parseSsOutput(fixture);
-      expect(parsed.length, 6);
+      expect(parsed.length, 9);
       final filtered = filterListeningPorts(
         parsed,
         excludedPorts: const {22, 4096, 4097},
