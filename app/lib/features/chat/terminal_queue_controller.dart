@@ -345,12 +345,17 @@ String terminalQueueReason(
   if (item.state == TerminalQueueItemState.failed) {
     return item.error ?? 'Gửi thất bại; chữ có thể còn trong ô nhập terminal.';
   }
+  if (item.state == TerminalQueueItemState.sending) {
+    return 'Đang gửi tới terminal…';
+  }
   if (!liveOnTerminal) {
     return 'Terminal không còn mở; tin chờ đến khi phiên rcc mở lại.';
   }
   switch (item.reason) {
     case 'terminal_draft':
-      return 'Terminal đang có chữ gõ dở nên chưa dừng được.';
+      return item.mode == TerminalQueueMode.now
+          ? 'Terminal đang có chữ gõ dở nên chưa dừng được.'
+          : 'Terminal đang có chữ gõ dở; sẽ gửi khi ô nhập trống.';
     case 'permission_prompt':
       return 'Terminal đang chờ phê duyệt quyền nên chưa dừng được.';
     case 'waiting_response':
@@ -359,8 +364,12 @@ String terminalQueueReason(
   if (waitingForPermission || sessionState == AgentSessionState.waiting) {
     return 'Đang chờ bạn phê duyệt quyền.';
   }
-  if (sessionState == AgentSessionState.running) return 'Agent đang chạy.';
-  return 'Terminal đang bận hoặc đang gõ dở.';
+  if (sessionState == AgentSessionState.running) {
+    return item.mode == TerminalQueueMode.now
+        ? 'Đang dừng lượt hiện tại để gửi ngay…'
+        : 'Agent đang chạy; sẽ gửi khi rảnh.';
+  }
+  return 'Đang chuyển vào terminal…';
 }
 
 bool terminalQueueActive({

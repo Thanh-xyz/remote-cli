@@ -179,7 +179,22 @@ void main() {
         liveOnTerminal: true,
         sessionState: AgentSessionState.running,
       ),
-      'Agent đang chạy.',
+      'Agent đang chạy; sẽ gửi khi rảnh.',
+    );
+    expect(
+      terminalQueueReason(
+        item('n', TerminalQueueItemState.queued, mode: TerminalQueueMode.now),
+        liveOnTerminal: true,
+        sessionState: AgentSessionState.running,
+      ),
+      'Đang dừng lượt hiện tại để gửi ngay…',
+    );
+    expect(
+      terminalQueueReason(
+        item('s', TerminalQueueItemState.sending),
+        liveOnTerminal: true,
+      ),
+      'Đang gửi tới terminal…',
     );
     expect(
       terminalQueueReason(
@@ -191,7 +206,7 @@ void main() {
     );
     expect(
       terminalQueueReason(queued, liveOnTerminal: true),
-      'Terminal đang bận hoặc đang gõ dở.',
+      'Đang chuyển vào terminal…',
     );
     expect(
       terminalQueueReason(
