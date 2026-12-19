@@ -1413,6 +1413,21 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         : null;
     final queueState = ref.watch(terminalQueueControllerProvider(_queueKey));
     ref.listen(
+      chatControllerProvider(_key).select((value) => value.messages.length),
+      (before, next) {
+        if (before != null &&
+            next > before &&
+            capabilities.terminalQueue &&
+            ref.read(terminalQueueControllerProvider(_queueKey)).hasPending) {
+          unawaited(
+            ref
+                .read(terminalQueueControllerProvider(_queueKey).notifier)
+                .refresh(silent: true),
+          );
+        }
+      },
+    );
+    ref.listen(
       chatControllerProvider(_key).select((value) => value.liveOnTerminal),
       (before, next) {
         if (before != next && capabilities.terminalQueue) {
@@ -2867,7 +2882,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             ));
     return SessionPolling(
       interval: queueItems.any((item) => item.state.pending)
-          ? const Duration(seconds: 3)
+          ? const Duration(seconds: 1)
           : const Duration(seconds: 30),
       enabled: queuePolling,
       onPoll: () async {

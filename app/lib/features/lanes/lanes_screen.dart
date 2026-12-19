@@ -73,6 +73,9 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
 
   String get _serverPath => '/servers/${Uri.encodeComponent(widget.serverId)}';
 
+  String get _chatPath =>
+      '/chat?serverId=${Uri.encodeComponent(widget.serverId)}';
+
   @override
   Widget build(BuildContext context) {
     ref.listen(handoffControllerProvider(widget.serverId), (before, next) {
@@ -107,7 +110,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
         serverId: widget.serverId,
         lane: selected,
         autoFocusInput: widget.autoFocusInput,
-        onBack: () => context.go(_serverPath),
+        onBack: () => context.go(_chatPath),
       );
     }
     return Scaffold(
@@ -122,7 +125,7 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
               ? 'Về danh sách server'
               : 'Về danh sách lane',
           onPressed: () =>
-              context.go(widget.selectedSessionId == null ? '/' : _serverPath),
+              context.go(widget.selectedSessionId == null ? '/' : _chatPath),
           icon: const Icon(Icons.arrow_back),
         ),
         actions: [
