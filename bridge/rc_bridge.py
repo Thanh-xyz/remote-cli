@@ -6828,8 +6828,8 @@ class AntigravityAdapter:
                              "stream": False, "resume": False, "permissions": False,
                              "history": True, "permissionMode": "configured-rules", "imageInput": False,
                              "terminalQueue": True,
-                             "compact": False,
-                             "compactReason": "Antigravity chưa xác minh được lệnh nén context qua ACP/stream-json.",
+                             "compact": True,
+                             "compactReason": "Antigravity chỉ hỗ trợ /compact cho phiên đang chạy ở terminal (rcc); chưa hỗ trợ qua ACP/stream-json.",
                              "imageInputReason": "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."}
 
     def record_initialize(self, initialized):
@@ -7421,6 +7421,15 @@ class AntigravityAdapter:
                 if isinstance(entry.get("model"), str) and entry["model"]:
                     message["model"] = entry["model"]
                 rows.append(message)
+            elif kind == "CHECKPOINT" and entry.get("status") == "DONE":
+                rows.append({
+                    "id": mid,
+                    "role": "assistant",
+                    "createdAt": created,
+                    "completedAt": created,
+                    "turnComplete": True,
+                    "parts": [{"id": mid + ":t", "type": "text", "text": "Đã nén ngữ cảnh."}],
+                })
         return rows
 
     def messages(self, session, limit, before):
@@ -9096,24 +9105,26 @@ class TerminalQueue:
                 "SELECT seq,interrupted FROM terminal_queue WHERE session=? AND state='queued'"
                 " AND mode='now' ORDER BY seq LIMIT 1", (sid,)).fetchone()
         if not row or row[1] or not self.responded(session):
-            return  # The oldest `now` message already had its one Escape.
+            return False  # The oldest `now` message already had its one Escape.
         # Claim the attempt first, so a concurrent add/worker cannot Escape twice.
         with self.bridge.lock, self.bridge.db:
             claimed = self.bridge.db.execute(
                 "UPDATE terminal_queue SET interrupted=1 WHERE seq=? AND state='queued' AND interrupted=0",
                 (row[0],)).rowcount
         if not claimed:
-            return
+            return False
         try:
             reply = self.call(terminal[0], op="interrupt")
         except (OSError, ValueError):
-            return  # It may have reached the terminal; never risk a second Escape.
+            return False  # It may have reached the terminal; never risk a second Escape.
         if not reply.get("ok"):
             # rcc refuses before writing, so a later tick may try again.
             with self.bridge.lock, self.bridge.db:
                 self.bridge.db.execute(
                     "UPDATE terminal_queue SET interrupted=0 WHERE seq=? AND state='queued' AND interrupted=1",
                     (row[0],))
+            return False
+        return True
 
     def cancel(self, sid, pid):
         sid = self.bridge.session(sid, check_recovery=False)["id"]
@@ -9146,7 +9157,9 @@ class TerminalQueue:
 
     @staticmethod
     def compact_acknowledged(row):
-        """A slash command row or compact boundary proves `/compact` reached Claude."""
+        """A slash command row, checkpoint, or compact boundary proves `/compact` reached the CLI."""
+        if row.get("type") == "CHECKPOINT":
+            return True
         if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
             return True
         if row.get("type") != "user" or row.get("isSidechain"):
@@ -9273,11 +9286,14 @@ class TerminalQueue:
                     terminal = self.find(session)
                     if not terminal:
                         continue
-                    self.interrupt_queued(session, terminal)
+                    did_interrupt = bool(self.interrupt_queued(session, terminal))
                     if terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
-                        if _mode == "now":
-                            self.bridge.closed.wait(0.3)
-                            terminal = self.find(session)
+                        if _mode == "now" and did_interrupt:
+                            for _ in range(6):
+                                self.bridge.closed.wait(0.25)
+                                terminal = self.find(session)
+                                if not terminal or (terminal[1].get("state") == "idle" and terminal[1].get("draft") is False):
+                                    break
                             if not terminal or terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
                                 continue
                         else:
@@ -11227,7 +11243,7 @@ class Bridge:
         self.background_phantoms = set()
         self.background_processes = {}
         self.background_pending = []
-        self.last_live, self.missing_since = {}, {}
+        self.last_live, self.missing_since, self.terminal_stopped_at = {}, {}, {}
         self.single_at = {}
         self.scan_interval = 300
         try:
@@ -15335,14 +15351,24 @@ class Bridge:
                         session.update(state=state, status="idle")
         elif session.get("backend") == "antigravity":
             native = self.agy.conversation(sid)
-            # Native discovery may retain active after an owned interrupt. The
-            # durable stopped marker survives reconnect/restart; a discovered
-            # external owner below still takes precedence over this marker.
-            stopped = (session.get("origin") == "app" and session.get("stoppedAt") and
-                       timestamp_seconds(self.agy.status_modified.get(native)) <= timestamp_seconds(session["stoppedAt"]) and
-                       getattr(self.processes, "available", True))
+            # Native discovery may retain active after an owned or terminal interrupt.
+            # Keep the session idle/stopped until the transcript advances past the stop time.
+            stopped_at = max(
+                timestamp_seconds(session.get("stoppedAt")),
+                self.terminal_stopped_at.get(sid, 0.0),
+            )
+            transcript_mtime = self._antigravity_transcript_mtime(native) if stopped_at > 0 else 0.0
+            if stopped_at > 0 and transcript_mtime > stopped_at + 1.0:
+                self.terminal_stopped_at.pop(sid, None)
+                stopped_at = 0.0
+            app_stopped = (session.get("origin") == "app" and session.get("stoppedAt") and
+                           timestamp_seconds(self.agy.status_modified.get(native)) <= timestamp_seconds(session["stoppedAt"]) and
+                           getattr(self.processes, "available", True))
+            terminal_stopped = stopped_at > 0 and transcript_mtime <= stopped_at + 1.0
+            stopped = bool(app_stopped or terminal_stopped)
             if stopped:
-                session.update(status="idle", state="stopped", liveOnTerminal=False)
+                has_terminal = self.terminal_queue.find(session) is not None
+                session.update(status="idle", state="stopped", liveOnTerminal=has_terminal and not app_stopped)
             if self.agy.cached_statuses().get(native) == "active" and not stopped:
                 t_state = self._antigravity_transcript_state(native)
                 if t_state == "running":
@@ -15438,6 +15464,16 @@ class Bridge:
         except OSError:
             return False
 
+    def _antigravity_transcript_mtime(self, native):
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return 0.0
+        path = (self.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
     def _antigravity_transcript_state(self, native):
         """Return 'running', 'waiting', or 'idle' from the Antigravity transcript."""
         if not native or not re.fullmatch(UUID_PATTERN, native):
@@ -15463,21 +15499,29 @@ class Bridge:
             if not isinstance(entry, dict):
                 continue
             kind = entry.get("type")
+            if kind == "CHECKPOINT":
+                return "idle" if entry.get("status") == "DONE" else "running"
             if kind == "USER_INPUT":
                 return "running"
-            if kind in ("TOOL_RESULT", "TOOL_RESPONSE"):
+            if kind in ("GENERIC", "TOOL_RESULT", "TOOL_RESPONSE"):
                 return "running"
             if kind == "PLANNER_RESPONSE":
+                status = entry.get("status")
+                if status in ("CANCELED", "CANCELLED"):
+                    return "idle"
+                if status and status != "DONE":
+                    return "running"
                 calls = entry.get("tool_calls") or entry.get("toolCalls") or []
                 if isinstance(calls, list) and calls:
                     for call in calls:
-                        if isinstance(call, dict) and call.get("name") == "ask_question":
+                        name = (call.get("name") or "").lower() if isinstance(call, dict) else ""
+                        if "question" in name or "askuser" in name or "ask_user" in name:
                             return "waiting"
                     return "running"
                 content = entry.get("content")
                 if isinstance(content, str) and content.strip():
                     return "idle"
-                thought = entry.get("thought")
+                thought = entry.get("thinking") or entry.get("thought")
                 if isinstance(thought, str) and thought.strip():
                     return "running"
                 return "idle"
@@ -18557,6 +18601,15 @@ class Bridge:
         with self.lock:
             backend = self.session(sid)["backend"]
         if backend == "antigravity":
+            with self.lock:
+                session = self.session(sid)
+            terminal = self.terminal_queue.find(session)
+            if terminal:
+                return self.terminal_queue.queue_compact(session)
+            if session.get("liveOnTerminal") and session.get("liveKind") != "headless":
+                raise ApiError(409, "terminal_control_unavailable",
+                               "Phiên đang chạy trên terminal nhưng chưa gắn điều khiển rcc. "
+                               "Hãy gắn điều khiển hoặc mở lại phiên bằng `rcc agy` rồi thử nén context.")
             raise ApiError(501, "compaction_unsupported", self.agy.capabilities["compactReason"])
         if backend not in ("claude", "codex"):
             raise ApiError(501, "compaction_unsupported", "CLI chưa hỗ trợ nén context qua bridge.")
@@ -18837,6 +18890,7 @@ class Bridge:
                 reply = self.terminal_queue.call(terminal[0], op="interrupt")
                 if reply.get("ok") or reply.get("error") == "terminal_idle":
                     with self.lock:
+                        self.terminal_stopped_at[sid] = time.time()
                         self.save_turn_state(sid, "stopped", "idle")
                     self.bus.emit("session.status", sid, {"status": "idle", "state": "stopped"},
                                   terminal_session.get("backend", "claude"))

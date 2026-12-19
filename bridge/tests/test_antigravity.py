@@ -104,8 +104,8 @@ class AntigravityTest(unittest.TestCase):
                                                "terminalQueue": True,
                                                "archive": True, "complete": True, "forceArchive": True, "bgAttach": True,
                                                "sessionTree": True, "permissionAutomation": True,
-                                               "compact": False,
-                                               "compactReason": "Antigravity chưa xác minh được lệnh nén context qua ACP/stream-json."})
+                                               "compact": True,
+                                               "compactReason": "Antigravity chỉ hỗ trợ /compact cho phiên đang chạy ở terminal (rcc); chưa hỗ trợ qua ACP/stream-json."})
         for auth, expected in (("false", False), ("unknown", None)):
             (self.work / "agy-auth").write_text(auth)
             self.refresh()
