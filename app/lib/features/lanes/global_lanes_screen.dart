@@ -51,6 +51,18 @@ import 'session_tree.dart';
 import 'project_group_preferences.dart';
 import 'project_directories.dart';
 
+String _formatRunningDuration(DateTime now, DateTime startedAt) {
+  final diff = now.difference(startedAt);
+  if (diff.isNegative) return '0s';
+  if (diff.inMinutes < 1) return '${diff.inSeconds}s';
+  if (diff.inHours < 1) {
+    final secs = diff.inSeconds % 60;
+    return '${diff.inMinutes}m ${secs.toString().padLeft(2, '0')}s';
+  }
+  final mins = diff.inMinutes % 60;
+  return '${diff.inHours}g ${mins.toString().padLeft(2, '0')}m';
+}
+
 String _relativeUpdatedAt(DateTime updatedAt, DateTime now) {
   final elapsed = now.difference(updatedAt);
   if (updatedAt.millisecondsSinceEpoch == 0) return 'Chưa rõ thời gian';
@@ -1323,14 +1335,21 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         },
     ];
     if (entry.flags.pinned) sub.add('Đã ghim');
+    final runningSuffix = lane.countsAsRunning && lane.busySince != null
+        ? ' · ${_formatRunningDuration(DateTime.now(), lane.busySince!)}'
+        : '';
     final activity =
-        (lane.liveKind == 'headless' ? 'Đang chạy (workflow)' : null) ??
+        (lane.liveKind == 'headless'
+            ? 'Đang chạy (workflow)$runningSuffix'
+            : null) ??
         (lane.liveOnTerminal == true
-            ? 'Đang chạy ở terminal${lane.isWaiting
-                  ? ' · Chờ bạn${lane.waitingFor == null ? '' : ': ${lane.waitingFor}'}'
+            ? lane.isWaiting
+                  ? 'Terminal · Chờ bạn${lane.waitingFor == null ? '' : ': ${lane.waitingFor}'}'
+                  : lane.sessionState == AgentSessionState.finished
+                  ? 'Terminal · Đã hoàn tất'
                   : lane.sessionState == AgentSessionState.idle
-                  ? ' · Đang nghỉ'
-                  : ''}'
+                  ? 'Terminal · Đang nghỉ'
+                  : 'Đang chạy ở terminal$runningSuffix'
             : null) ??
         (lane.isWaiting && !lane.needsAttention
             ? 'Chờ bạn${lane.waitingFor == null ? '' : ': ${lane.waitingFor}'}'
