@@ -19156,18 +19156,24 @@ class Bridge:
         results = {}
         # 1. Antigravity transcripts (default + account overlays)
         brain_roots = [self.home / ".gemini" / "antigravity-cli" / "brain"]
-        overlay_root = self.home / ".local" / "share" / "remote-cli" / "antigravity-accounts"
-        if overlay_root.is_dir():
-            try:
-                for child in overlay_root.iterdir():
-                    cand = child / ".gemini" / "antigravity-cli" / "brain"
-                    if cand.is_dir():
-                        brain_roots.append(cand)
-            except OSError:
-                pass
+        for overlay_root in (
+            self.home / ".config" / "remote-cli" / "antigravity-accounts",
+            self.home / ".local" / "share" / "remote-cli" / "antigravity-accounts",
+        ):
+            if overlay_root.is_dir():
+                try:
+                    for child in overlay_root.iterdir():
+                        cand = child / ".gemini" / "antigravity-cli" / "brain"
+                        if cand.is_dir():
+                            brain_roots.append(cand)
+                except OSError:
+                    pass
+        seen_brain = set()
         for root in brain_roots:
-            if not root.is_dir():
+            key = str(root)
+            if key in seen_brain or not root.is_dir():
                 continue
+            seen_brain.add(key)
             try:
                 for conv in root.iterdir():
                     if not re.fullmatch(UUID_PATTERN, conv.name):
@@ -19185,12 +19191,23 @@ class Bridge:
                 continue
 
         # 2. Claude Code transcripts
-        claude_roots = [self.projects]
+        claude_roots = []
+        file_accounts = getattr(self, "file_accounts", None)
+        if isinstance(file_accounts, dict):
+            for files in file_accounts.values():
+                proj = getattr(files, "projects", None)
+                if proj is not None:
+                    claude_roots.append(Path(proj))
+        default_claude = self.home / ".claude" / "projects"
+        claude_roots.append(default_claude)
+        seen_claude = set()
         for root in claude_roots:
-            if not root or not Path(root).is_dir():
+            key = str(root)
+            if key in seen_claude or not root.is_dir():
                 continue
+            seen_claude.add(key)
             try:
-                for proj in Path(root).iterdir():
+                for proj in root.iterdir():
                     if not proj.is_dir():
                         continue
                     for jpath in proj.glob("*.jsonl"):
