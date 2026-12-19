@@ -11243,7 +11243,7 @@ class Bridge:
         self.background_phantoms = set()
         self.background_processes = {}
         self.background_pending = []
-        self.last_live, self.missing_since = {}, {}
+        self.last_live, self.missing_since, self.terminal_stopped_at = {}, {}, {}
         self.single_at = {}
         self.scan_interval = 300
         try:
@@ -15351,14 +15351,24 @@ class Bridge:
                         session.update(state=state, status="idle")
         elif session.get("backend") == "antigravity":
             native = self.agy.conversation(sid)
-            # Native discovery may retain active after an owned interrupt. The
-            # durable stopped marker survives reconnect/restart; a discovered
-            # external owner below still takes precedence over this marker.
-            stopped = (session.get("origin") == "app" and session.get("stoppedAt") and
-                       timestamp_seconds(self.agy.status_modified.get(native)) <= timestamp_seconds(session["stoppedAt"]) and
-                       getattr(self.processes, "available", True))
+            # Native discovery may retain active after an owned or terminal interrupt.
+            # Keep the session idle/stopped until the transcript advances past the stop time.
+            stopped_at = max(
+                timestamp_seconds(session.get("stoppedAt")),
+                self.terminal_stopped_at.get(sid, 0.0),
+            )
+            transcript_mtime = self._antigravity_transcript_mtime(native) if stopped_at > 0 else 0.0
+            if stopped_at > 0 and transcript_mtime > stopped_at + 1.0:
+                self.terminal_stopped_at.pop(sid, None)
+                stopped_at = 0.0
+            app_stopped = (session.get("origin") == "app" and session.get("stoppedAt") and
+                           timestamp_seconds(self.agy.status_modified.get(native)) <= timestamp_seconds(session["stoppedAt"]) and
+                           getattr(self.processes, "available", True))
+            terminal_stopped = stopped_at > 0 and transcript_mtime <= stopped_at + 1.0
+            stopped = bool(app_stopped or terminal_stopped)
             if stopped:
-                session.update(status="idle", state="stopped", liveOnTerminal=False)
+                has_terminal = self.terminal_queue.find(session) is not None
+                session.update(status="idle", state="stopped", liveOnTerminal=has_terminal and not app_stopped)
             if self.agy.cached_statuses().get(native) == "active" and not stopped:
                 t_state = self._antigravity_transcript_state(native)
                 if t_state == "running":
@@ -15453,6 +15463,16 @@ class Bridge:
             return path is not None and time.time() - path.stat().st_mtime < 10
         except OSError:
             return False
+
+    def _antigravity_transcript_mtime(self, native):
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return 0.0
+        path = (self.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
 
     def _antigravity_transcript_state(self, native):
         """Return 'running', 'waiting', or 'idle' from the Antigravity transcript."""
@@ -18870,6 +18890,7 @@ class Bridge:
                 reply = self.terminal_queue.call(terminal[0], op="interrupt")
                 if reply.get("ok") or reply.get("error") == "terminal_idle":
                     with self.lock:
+                        self.terminal_stopped_at[sid] = time.time()
                         self.save_turn_state(sid, "stopped", "idle")
                     self.bus.emit("session.status", sid, {"status": "idle", "state": "stopped"},
                                   terminal_session.get("backend", "claude"))
