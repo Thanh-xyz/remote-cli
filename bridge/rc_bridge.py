@@ -15478,19 +15478,25 @@ class Bridge:
                 return "idle" if entry.get("status") == "DONE" else "running"
             if kind == "USER_INPUT":
                 return "running"
-            if kind in ("TOOL_RESULT", "TOOL_RESPONSE"):
+            if kind in ("GENERIC", "TOOL_RESULT", "TOOL_RESPONSE"):
                 return "running"
             if kind == "PLANNER_RESPONSE":
+                status = entry.get("status")
+                if status in ("CANCELED", "CANCELLED"):
+                    return "idle"
+                if status and status != "DONE":
+                    return "running"
                 calls = entry.get("tool_calls") or entry.get("toolCalls") or []
                 if isinstance(calls, list) and calls:
                     for call in calls:
-                        if isinstance(call, dict) and call.get("name") == "ask_question":
+                        name = (call.get("name") or "").lower() if isinstance(call, dict) else ""
+                        if "question" in name or "askuser" in name or "ask_user" in name:
                             return "waiting"
                     return "running"
                 content = entry.get("content")
                 if isinstance(content, str) and content.strip():
                     return "idle"
-                thought = entry.get("thought")
+                thought = entry.get("thinking") or entry.get("thought")
                 if isinstance(thought, str) and thought.strip():
                     return "running"
                 return "idle"

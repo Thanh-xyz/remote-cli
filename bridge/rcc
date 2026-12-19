@@ -463,19 +463,33 @@ def _agy_transcript_state(session_id):
         if not isinstance(entry, dict):
             continue
         kind = entry.get("type")
+        if kind == "CHECKPOINT":
+            return "idle" if entry.get("status") == "DONE" else "busy"
         if kind == "USER_INPUT":
             return "busy"
+        if kind in ("GENERIC", "TOOL_RESULT", "TOOL_RESPONSE"):
+            return "busy"
         if kind == "PLANNER_RESPONSE":
-            if entry.get("status") != "DONE":
+            status = entry.get("status")
+            if status in ("CANCELED", "CANCELLED"):
+                return "idle"
+            if status and status != "DONE":
                 return "busy"
             tool_calls = entry.get("tool_calls") or entry.get("toolCalls")
-            if isinstance(tool_calls, list):
+            if isinstance(tool_calls, list) and tool_calls:
                 for tc in tool_calls:
                     name = (tc.get("name") or "").lower() if isinstance(tc, dict) else ""
                     if "question" in name or "askuser" in name or "ask_user" in name:
                         return "waiting"
+                return "busy"
+            content = entry.get("content")
+            if isinstance(content, str) and content.strip():
+                return "idle"
+            thought = entry.get("thinking") or entry.get("thought")
+            if isinstance(thought, str) and thought.strip():
+                return "busy"
             return "idle"
-        return "idle"
+        continue
     return "idle"
 
 
