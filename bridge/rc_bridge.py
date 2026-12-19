@@ -18814,7 +18814,23 @@ class Bridge:
             else:
                 owns_close = False
             if runtime is None and (session.get("liveOnTerminal") or session.get("liveKind") == "headless"):
-                raise ApiError(409, "session_active", "Phiên đang do terminal hoặc workflow điều khiển; chưa dừng phiên đó.")
+                terminal_session = dict(session)
+            else:
+                terminal_session = None
+        if terminal_session is not None:
+            terminal = self.terminal_queue.find(terminal_session)
+            if terminal is not None:
+                reply = self.terminal_queue.call(terminal[0], op="interrupt")
+                if reply.get("ok") or reply.get("error") == "terminal_idle":
+                    with self.lock:
+                        self.save_turn_state(sid, "stopped", "idle")
+                    self.bus.emit("session.status", sid, {"status": "idle", "state": "stopped"},
+                                  terminal_session.get("backend", "claude"))
+                    return {"ok": True}
+                if reply.get("error") == "terminal_draft":
+                    raise ApiError(409, "terminal_draft", "Terminal đang có chữ gõ dở; chưa thể gửi Esc.")
+                raise ApiError(503, "interrupt_failed", "Chưa gửi được phím Esc tới terminal.")
+            raise ApiError(409, "session_active", "Phiên đang do terminal hoặc workflow điều khiển; chưa dừng phiên đó.")
         if owns_close:
             try:
                 runtime.stop(interrupt=True)

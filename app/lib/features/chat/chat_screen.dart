@@ -2768,20 +2768,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                         : null,
                                     icon: Icons.arrow_upward_rounded,
                                   ),
-                                if (state.busy && capabilities.interrupt)
-                                  ChatComposerButton(
-                                    key: const ValueKey('chat-stop'),
-                                    onPressed:
-                                        !state.connected ||
-                                            state.stopping ||
-                                            state.externalReadOnly
-                                        ? null
-                                        : () => unawaited(
-                                            _perform(_controller.stop),
-                                          ),
-                                    busy: state.stopping,
-                                    icon: Icons.stop_rounded,
-                                    label: 'Dừng agent',
+                                if ((state.busy ||
+                                        state.thinking ||
+                                        state.sessionState ==
+                                            AgentSessionState.running) &&
+                                    (capabilities.interrupt || queueMode))
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 4),
+                                    child: ChatComposerButton(
+                                      key: const ValueKey('chat-stop'),
+                                      onPressed:
+                                          !state.connected ||
+                                              state.stopping ||
+                                              state.externalReadOnly
+                                          ? null
+                                          : () => unawaited(
+                                              _perform(_controller.stop),
+                                            ),
+                                      busy: state.stopping,
+                                      icon: Icons.stop_rounded,
+                                      label: 'Dừng agent (Esc)',
+                                    ),
                                   ),
                                 if (queueMode)
                                   ChatComposerButton(
