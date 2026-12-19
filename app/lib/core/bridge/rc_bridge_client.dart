@@ -809,6 +809,13 @@ class RcBridgeClient {
     await request('POST', '${_sessionPath(sessionId)}/interrupt');
   }
 
+  Future<String> openInTerminal(String sessionId) async {
+    final body = bridgeObject(
+      await request('POST', '${_sessionPath(sessionId)}/open-terminal'),
+    );
+    return (body['message'] as String?) ?? 'Đã mở phiên trên terminal PC.';
+  }
+
   Future<TerminalQueueSnapshot> terminalQueue(String sessionId) async =>
       TerminalQueueSnapshot.fromJson(
         bridgeObject(await request('GET', '${_sessionPath(sessionId)}/queue')),

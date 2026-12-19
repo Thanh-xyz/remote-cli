@@ -1062,12 +1062,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final canForceClose =
         capabilities.forceArchive &&
         (lane.isRunning || lane.isWaiting || lane.status == LaneStatus.error);
+    final bridgeClient = ref
+        .read(bridgeTransportProvider(widget.serverId))
+        .asData
+        ?.value
+        ?.client;
+    final canOpenTerminal =
+        bridgeClient != null &&
+        (lane.backend == AgentBackendId.antigravity ||
+            lane.backend == AgentBackendId.claude);
     final action = await showCupertinoModalPopup<String>(
       context: context,
       builder: (context) => CupertinoActionSheet(
         title: const Text('Thao tác với chat'),
         actions: [
           SessionAutomationControls(chatKey: _key),
+          if (canOpenTerminal)
+            CupertinoActionSheetAction(
+              key: const ValueKey('chat-open-terminal'),
+              onPressed: () => Navigator.pop(context, 'open-terminal'),
+              child: const Text('Mở trên terminal PC'),
+            ),
           if (attach != null)
             CupertinoActionSheetAction(
               onPressed: () => Navigator.pop(context, 'attach'),
@@ -1103,6 +1118,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     if (!mounted || action == null) return;
     if (action == 'reload') {
       await _controller.reload();
+    } else if (action == 'open-terminal') {
+      await _openInTerminal(lane);
     } else if (action == 'attach' && attach != null) {
       await confirmAttachControl(context, attach: attach);
     } else if (action == 'force-close') {
@@ -1119,6 +1136,48 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             if (action == 'install' || action == 'remove') 'action': action,
           },
         ).toString(),
+      );
+    }
+  }
+
+  Future<void> _openInTerminal(Lane lane) async {
+    final bridge = ref
+        .read(bridgeTransportProvider(widget.serverId))
+        .asData
+        ?.value
+        ?.client;
+    if (bridge == null) return;
+    final prefix = '${lane.backend.name}:';
+    final localId = lane.id.startsWith(prefix)
+        ? lane.id.substring(prefix.length)
+        : lane.id;
+    try {
+      final message = await bridge.openInTerminal(localId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message)),
+      );
+      unawaited(
+        Future<void>.delayed(const Duration(milliseconds: 1500), () async {
+          if (!mounted) return;
+          await _controller.refresh(silent: true);
+          if (!mounted) return;
+          await ref
+              .read(terminalQueueControllerProvider(_queueKey).notifier)
+              .refresh();
+        }),
+      );
+    } on RcBridgeException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message)),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Không mở được phiên trên terminal PC. Hãy thử lại.'),
+        ),
       );
     }
   }
