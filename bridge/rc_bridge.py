@@ -9105,24 +9105,26 @@ class TerminalQueue:
                 "SELECT seq,interrupted FROM terminal_queue WHERE session=? AND state='queued'"
                 " AND mode='now' ORDER BY seq LIMIT 1", (sid,)).fetchone()
         if not row or row[1] or not self.responded(session):
-            return  # The oldest `now` message already had its one Escape.
+            return False  # The oldest `now` message already had its one Escape.
         # Claim the attempt first, so a concurrent add/worker cannot Escape twice.
         with self.bridge.lock, self.bridge.db:
             claimed = self.bridge.db.execute(
                 "UPDATE terminal_queue SET interrupted=1 WHERE seq=? AND state='queued' AND interrupted=0",
                 (row[0],)).rowcount
         if not claimed:
-            return
+            return False
         try:
             reply = self.call(terminal[0], op="interrupt")
         except (OSError, ValueError):
-            return  # It may have reached the terminal; never risk a second Escape.
+            return False  # It may have reached the terminal; never risk a second Escape.
         if not reply.get("ok"):
             # rcc refuses before writing, so a later tick may try again.
             with self.bridge.lock, self.bridge.db:
                 self.bridge.db.execute(
                     "UPDATE terminal_queue SET interrupted=0 WHERE seq=? AND state='queued' AND interrupted=1",
                     (row[0],))
+            return False
+        return True
 
     def cancel(self, sid, pid):
         sid = self.bridge.session(sid, check_recovery=False)["id"]
@@ -9284,11 +9286,14 @@ class TerminalQueue:
                     terminal = self.find(session)
                     if not terminal:
                         continue
-                    self.interrupt_queued(session, terminal)
+                    did_interrupt = bool(self.interrupt_queued(session, terminal))
                     if terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
-                        if _mode == "now":
-                            self.bridge.closed.wait(0.3)
-                            terminal = self.find(session)
+                        if _mode == "now" and did_interrupt:
+                            for _ in range(6):
+                                self.bridge.closed.wait(0.25)
+                                terminal = self.find(session)
+                                if not terminal or (terminal[1].get("state") == "idle" and terminal[1].get("draft") is False):
+                                    break
                             if not terminal or terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
                                 continue
                         else:
