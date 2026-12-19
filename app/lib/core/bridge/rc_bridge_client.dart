@@ -359,6 +359,11 @@ class RcBridgeClient {
     await request('POST', '${_accountPath(id)}/logout');
   }
 
+  Future<ClaudeAccountQuota> claudeAccountUsage(String id) async {
+    final decoded = await request('GET', '${_accountPath(id)}/usage');
+    return ClaudeAccountQuota.fromJson(bridgeObject(decoded));
+  }
+
   Future<List<AntigravityAccount>> antigravityAccounts({
     bool refresh = false,
   }) async {

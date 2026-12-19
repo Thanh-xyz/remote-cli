@@ -635,7 +635,15 @@ class _ClaudeAccountLoginState extends ConsumerState<_ClaudeAccountLogin> {
       account: account,
       lastVisible: widget.lastVisible,
       working: widget.working || (_showLogin && _flow?.state.busy == true),
-      onViewLimit: () => _showClaudeLimitDialog(context, account),
+      onViewLimit: () => showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        builder: (_) => _ClaudeQuotaSheet(
+          serverId: widget.serverId,
+          account: account,
+        ),
+      ),
       onLogin: ssh == null ? null : _startLogin,
       onLogout: widget.onLogout,
       onHide: widget.onHide,
@@ -1598,44 +1606,289 @@ class _AntigravityAccountTileState
   }
 }
 
-Future<void> _showClaudeLimitDialog(
-  BuildContext context,
-  BridgeAccount account,
-) {
-  final limit = account.limit;
-  final reset = limit?.resetsAt?.toLocal();
-  final resetText = reset == null ? null : _formatResetTime(reset);
-  final statusText = limit?.blocked == true
-      ? 'Đang hết limit'
-      : limit?.warning == true
-      ? 'Sắp hết limit'
-      : 'Bình thường (chưa chạm giới hạn)';
-  return showDialog<void>(
-    context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: Text('Giới hạn · ${account.label}'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (account.email != null) Text('Tài khoản: ${account.email}'),
-          if (account.plan != null && account.plan!.isNotEmpty)
-            Text('Gói: ${account.plan}'),
-          const SizedBox(height: 8),
-          Text('Trạng thái: $statusText'),
-          if (limit?.scope != null && limit!.scope!.isNotEmpty)
-            Text('Phạm vi: ${limit.scope}'),
-          if (resetText != null) Text('Làm mới lúc: $resetText'),
-        ],
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(dialogContext),
-          child: const Text('Đóng'),
+class _ClaudeQuotaSheet extends ConsumerStatefulWidget {
+  const _ClaudeQuotaSheet({
+    required this.serverId,
+    required this.account,
+  });
+
+  final String serverId;
+  final BridgeAccount account;
+
+  @override
+  ConsumerState<_ClaudeQuotaSheet> createState() => _ClaudeQuotaSheetState();
+}
+
+class _ClaudeQuotaSheetState extends ConsumerState<_ClaudeQuotaSheet> {
+  ClaudeAccountQuota? _quota;
+  String? _error;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final connection = await ref.read(
+        bridgeTransportProvider(widget.serverId).future,
+      );
+      if (connection == null) {
+        throw StateError('Bridge chưa kết nối.');
+      }
+      final quota = await connection.client.claudeAccountUsage(
+        widget.account.id,
+      );
+      if (!mounted) return;
+      setState(() {
+        _quota = quota;
+        _loading = false;
+      });
+    } on RcBridgeException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _error = error.message;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'Không tải được giới hạn của tài khoản Claude này.';
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final account = widget.account;
+    final quota = _quota;
+    final plan = quota?.plan ?? account.plan;
+    final planLabel = plan == null || plan.isEmpty
+        ? null
+        : '${plan[0].toUpperCase()}${plan.substring(1)}';
+    final localLimit = quota?.localLimit ?? account.limit;
+    final localReset = localLimit?.resetsAt?.toLocal();
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                'Giới hạn · ${account.label}',
+                                style: theme.textTheme.titleMedium,
+                              ),
+                            ),
+                            if (planLabel != null) ...[
+                              const SizedBox(width: 8),
+                              Chip(
+                                label: Text(planLabel),
+                                visualDensity: VisualDensity.compact,
+                                side: BorderSide.none,
+                              ),
+                            ],
+                          ],
+                        ),
+                        if (account.email != null)
+                          Text(
+                            account.email!,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Tải lại',
+                    onPressed: _loading ? null : _load,
+                    icon: const Icon(Icons.refresh),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (_loading)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 24),
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              else if (_error != null)
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      _error!,
+                      style: TextStyle(color: theme.colorScheme.error),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton.tonal(
+                      onPressed: _load,
+                      child: const Text('Thử lại'),
+                    ),
+                  ],
+                )
+              else if (quota != null) ...[
+                if (quota.windows.isEmpty)
+                  Text(
+                    quota.note ?? 'Chưa có dữ liệu giới hạn cho tài khoản này.',
+                  )
+                else
+                  for (final w in quota.windows) ...[
+                    Builder(
+                      builder: (context) {
+                        final used = w.utilization.clamp(0.0, 100.0);
+                        final usedPct = used.round();
+                        final remainPct = (100 - usedPct).clamp(0, 100);
+                        final barColor = usedPct >= 90
+                            ? theme.colorScheme.error
+                            : usedPct >= 70
+                            ? Colors.orange.shade700
+                            : Colors.green.shade600;
+                        final reset = w.resetsAt?.toLocal();
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      w.name,
+                                      style: theme.textTheme.bodyMedium,
+                                    ),
+                                  ),
+                                  Text(
+                                    'Đã dùng $usedPct% · Còn $remainPct%',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                      color: barColor,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: LinearProgressIndicator(
+                                  value: used / 100.0,
+                                  minHeight: 6,
+                                  color: barColor,
+                                ),
+                              ),
+                              if (reset != null) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  'Làm mới: ${_formatResetTime(reset)}',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                              if (w.lockedReason != null &&
+                                  w.lockedReason!.isNotEmpty) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  w.lockedReason!,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.error,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                if (quota.breakdown.isNotEmpty) ...[
+                  const Divider(height: 16),
+                  Text('Chi tiết 7 ngày', style: theme.textTheme.titleSmall),
+                  const SizedBox(height: 6),
+                  for (final row in quota.breakdown)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              row.name,
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          ),
+                          Text(
+                            '${row.percentOfLimit.round()}% giới hạn',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+                if (quota.extraUsage != null) ...[
+                  const Divider(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Extra usage',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ),
+                      Text(
+                        quota.extraUsage!.enabled
+                            ? (quota.extraUsage!.utilization != null
+                                  ? 'Bật (${quota.extraUsage!.utilization!.round()}%)'
+                                  : 'Đang bật')
+                            : 'Đang tắt',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                if (localLimit?.blocked == true ||
+                    localLimit?.warning == true) ...[
+                  const Divider(height: 16),
+                  Text(
+                    localLimit!.blocked
+                        ? 'Phiên gần nhất đã chạm giới hạn${localReset == null ? '' : ' (làm mới ${_formatResetTime(localReset)})'}.'
+                        : 'Phiên gần nhất cảnh báo sắp chạm giới hạn.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: localLimit.blocked
+                          ? theme.colorScheme.error
+                          : Colors.orange.shade800,
+                    ),
+                  ),
+                ],
+              ],
+            ],
+          ),
         ),
-      ],
-    ),
-  );
+      ),
+    );
+  }
 }
 
 String _formatResetTime(DateTime local) {
