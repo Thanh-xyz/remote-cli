@@ -1149,24 +1149,39 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
-  Future<void> _addText() async {
-    final paste = await showCupertinoModalPopup<bool>(
+  Future<void> _addContent({
+    required bool canAttachImage,
+    required String imageInputReason,
+  }) async {
+    final action = await showCupertinoModalPopup<String>(
       context: context,
       builder: (context) => CupertinoActionSheet(
         title: const Text('Thêm nội dung'),
+        message: !canAttachImage ? Text(imageInputReason) : null,
         actions: [
+          if (canAttachImage)
+            CupertinoActionSheetAction(
+              key: const ValueKey('chat-attach-image'),
+              onPressed: () => Navigator.pop(context, 'image'),
+              child: const Text('Đính kèm ảnh'),
+            ),
           CupertinoActionSheetAction(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(context, 'paste'),
             child: const Text('Dán văn bản'),
           ),
         ],
         cancelButton: CupertinoActionSheetAction(
-          onPressed: () => Navigator.pop(context, false),
+          onPressed: () => Navigator.pop(context),
           child: const Text('Huỷ'),
         ),
       ),
     );
-    if (paste != true) return;
+    if (!mounted || action == null) return;
+    if (action == 'image') {
+      await _pickImages();
+      return;
+    }
+    if (action != 'paste') return;
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     if (!mounted || data?.text == null) return;
     final selection = _text.selection;
@@ -2643,24 +2658,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                 ChatComposerButton(
                                   label: 'Thêm nội dung',
                                   icon: Icons.add_rounded,
-                                  onPressed: transferring || outgoing != null
-                                      ? null
-                                      : _addText,
-                                ),
-                                ChatComposerButton(
-                                  key: const ValueKey('chat-attach-image'),
-                                  label: canAttachImage
-                                      ? 'Đính kèm ảnh'
-                                      : imageInputReason,
-                                  icon: Icons.image_outlined,
                                   busy: _pickingImage,
                                   onPressed:
-                                      !canAttachImage ||
-                                          transferring ||
+                                      transferring ||
                                           outgoing != null ||
                                           _pickingImage
                                       ? null
-                                      : _pickImages,
+                                      : () => unawaited(
+                                          _addContent(
+                                            canAttachImage: canAttachImage,
+                                            imageInputReason: imageInputReason,
+                                          ),
+                                        ),
                                 ),
                                 ChatComposerButton(
                                   key: const ValueKey('chat-voice-button'),
@@ -2773,24 +2782,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                         state.sessionState ==
                                             AgentSessionState.running) &&
                                     (capabilities.interrupt || queueMode))
-                                  Padding(
-                                    padding: const EdgeInsets.only(right: 4),
-                                    child: ChatComposerButton(
-                                      key: const ValueKey('chat-stop'),
-                                      onPressed:
-                                          !state.connected ||
-                                              state.stopping ||
-                                              state.externalReadOnly
-                                          ? null
-                                          : () => unawaited(
-                                              _perform(_controller.stop),
-                                            ),
-                                      busy: state.stopping,
-                                      icon: Icons.stop_rounded,
-                                      label: 'Dừng agent (Esc)',
-                                    ),
+                                  ChatComposerButton(
+                                    key: const ValueKey('chat-stop'),
+                                    onPressed:
+                                        !state.connected ||
+                                            state.stopping ||
+                                            state.externalReadOnly
+                                        ? null
+                                        : () => unawaited(
+                                            _perform(_controller.stop),
+                                          ),
+                                    busy: state.stopping,
+                                    icon: Icons.stop_rounded,
+                                    label: 'Dừng agent (Esc)',
                                   ),
-                                if (queueMode)
+                                if (queueMode &&
+                                    (_text.text.trim().isNotEmpty ||
+                                        !(state.busy ||
+                                            state.thinking ||
+                                            state.sessionState ==
+                                                AgentSessionState.running)))
                                   ChatComposerButton(
                                     key: const ValueKey('queue-send'),
                                     label: _sendNow
@@ -2807,8 +2818,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                         ? Icons.bolt_rounded
                                         : Icons.schedule_rounded,
                                   )
-                                else if (!(state.busy &&
-                                    capabilities.interrupt))
+                                else if (!queueMode &&
+                                    !(state.busy && capabilities.interrupt))
                                   ChatComposerButton(
                                     key: const ValueKey('chat-send'),
                                     onPressed:

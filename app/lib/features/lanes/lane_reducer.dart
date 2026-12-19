@@ -233,9 +233,8 @@ LaneState laneSnapshot({
       staleNotices: old?.staleNotices ?? const [],
       busySince: busy
           ? (old?.status == LaneStatus.busy ? old?.busySince : null) ??
-                session.updatedAt ??
-                activityAt[session.id]
-          : old?.busySince,
+                DateTime.now()
+          : null,
     );
   }
   return LaneState(

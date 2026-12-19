@@ -7404,6 +7404,20 @@ class AntigravityAdapter:
                     "parts": parts,
                     "turnComplete": entry.get("status") == "DONE" and bool(isinstance(content, str) and content.strip()),
                 }
+                if message["turnComplete"]:
+                    message["completedAt"] = created
+                in_tok = entry.get("input_tokens")
+                out_tok = entry.get("output_tokens")
+                cache_tok = entry.get("cache_read_tokens")
+                if any(isinstance(v, (int, float)) and v > 0 for v in (in_tok, out_tok, cache_tok)):
+                    message["tokens"] = {
+                        "input": int(in_tok) if isinstance(in_tok, (int, float)) and in_tok > 0 else 0,
+                        "output": int(out_tok) if isinstance(out_tok, (int, float)) and out_tok > 0 else 0,
+                        "cache": {
+                            "read": int(cache_tok) if isinstance(cache_tok, (int, float)) and cache_tok > 0 else 0,
+                            "write": 0,
+                        },
+                    }
                 if isinstance(entry.get("model"), str) and entry["model"]:
                     message["model"] = entry["model"]
                 rows.append(message)
@@ -18994,6 +19008,222 @@ class Bridge:
             rules = self._load_automation_rules()
         return {"rules": rules, "presets": self._preset_summaries(rules)}
 
+    def _parse_agy_usage_file(self, path, sid):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        cache = getattr(self, "_usage_cache", None)
+        if cache is None:
+            cache = self._usage_cache = {}
+        ckey = (str(path), st.st_mtime_ns, st.st_size)
+        if ckey in cache:
+            return cache[ckey]
+        inp = out = cache_read = 0
+        model = None
+        first_ts = None
+        last_ts = None
+        try:
+            with path.open("r", encoding="utf-8", errors="ignore") as stream:
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    ts = timestamp_seconds(row.get("created_at"))
+                    if ts:
+                        if first_ts is None or ts < first_ts:
+                            first_ts = ts
+                        if last_ts is None or ts > last_ts:
+                            last_ts = ts
+                    if row.get("type") != "PLANNER_RESPONSE":
+                        continue
+                    if isinstance(row.get("model"), str) and row["model"]:
+                        model = row["model"]
+                    for key, target in (("input_tokens", "in"), ("output_tokens", "out"), ("cache_read_tokens", "cr")):
+                        val = row.get(key)
+                        if isinstance(val, (int, float)) and val > 0:
+                            if target == "in":
+                                inp += int(val)
+                            elif target == "out":
+                                out += int(val)
+                            else:
+                                cache_read += int(val)
+        except OSError:
+            return None
+        if inp + out + cache_read <= 0:
+            cache[ckey] = None
+            return None
+        created_ms = int((first_ts or st.st_mtime) * 1000)
+        updated_ms = int((last_ts or st.st_mtime) * 1000)
+        item = {
+            "id": sid,
+            "model": {"providerID": "antigravity", "id": model or "antigravity"},
+            "usageProviderName": "Antigravity",
+            "time": {"created": created_ms, "updated": updated_ms},
+            "tokens": {
+                "input": inp,
+                "output": out,
+                "reasoning": 0,
+                "cache": {"read": cache_read, "write": 0},
+            },
+        }
+        cache[ckey] = item
+        return item
+
+    def _parse_claude_usage_file(self, path, sid):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        cache = getattr(self, "_usage_cache", None)
+        if cache is None:
+            cache = self._usage_cache = {}
+        ckey = (str(path), st.st_mtime_ns, st.st_size)
+        if ckey in cache:
+            return cache[ckey]
+        by_msg = {}
+        model = None
+        first_ts = None
+        last_ts = None
+        seq = 0
+        try:
+            with path.open("r", encoding="utf-8", errors="ignore") as stream:
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    ts = timestamp_seconds(row.get("timestamp"))
+                    if ts:
+                        if first_ts is None or ts < first_ts:
+                            first_ts = ts
+                        if last_ts is None or ts > last_ts:
+                            last_ts = ts
+                    msg = row.get("message")
+                    if not isinstance(msg, dict):
+                        continue
+                    usage = msg.get("usage")
+                    if not isinstance(usage, dict):
+                        continue
+                    if isinstance(msg.get("model"), str) and msg["model"]:
+                        model = msg["model"]
+                    mid = msg.get("id") or f"anon:{seq}"
+                    seq += 1
+                    inp = int(usage.get("input_tokens") or 0)
+                    out = int(usage.get("output_tokens") or 0)
+                    cr = int(usage.get("cache_read_input_tokens") or 0)
+                    cw = int(usage.get("cache_creation_input_tokens") or 0)
+                    prev = by_msg.get(mid)
+                    if prev is None or (inp + out + cr + cw) >= sum(prev):
+                        by_msg[mid] = (max(0, inp), max(0, out), max(0, cr), max(0, cw))
+        except OSError:
+            return None
+        inp = sum(v[0] for v in by_msg.values())
+        out = sum(v[1] for v in by_msg.values())
+        cr = sum(v[2] for v in by_msg.values())
+        cw = sum(v[3] for v in by_msg.values())
+        if inp + out + cr + cw <= 0:
+            cache[ckey] = None
+            return None
+        created_ms = int((first_ts or st.st_mtime) * 1000)
+        updated_ms = int((last_ts or st.st_mtime) * 1000)
+        item = {
+            "id": sid,
+            "model": {"providerID": "anthropic", "id": model or "claude"},
+            "usageProviderName": "Claude Code",
+            "time": {"created": created_ms, "updated": updated_ms},
+            "tokens": {
+                "input": inp,
+                "output": out,
+                "reasoning": 0,
+                "cache": {"read": cr, "write": cw},
+            },
+        }
+        cache[ckey] = item
+        return item
+
+    def usage_sessions(self):
+        """Aggregates token usage across Antigravity and Claude Code transcripts."""
+        results = {}
+        # 1. Antigravity transcripts (default + account overlays)
+        brain_roots = [self.home / ".gemini" / "antigravity-cli" / "brain"]
+        for overlay_root in (
+            self.home / ".config" / "remote-cli" / "antigravity-accounts",
+            self.home / ".local" / "share" / "remote-cli" / "antigravity-accounts",
+        ):
+            if overlay_root.is_dir():
+                try:
+                    for child in overlay_root.iterdir():
+                        cand = child / ".gemini" / "antigravity-cli" / "brain"
+                        if cand.is_dir():
+                            brain_roots.append(cand)
+                except OSError:
+                    pass
+        seen_brain = set()
+        for root in brain_roots:
+            key = str(root)
+            if key in seen_brain or not root.is_dir():
+                continue
+            seen_brain.add(key)
+            try:
+                for conv in root.iterdir():
+                    if not re.fullmatch(UUID_PATTERN, conv.name):
+                        continue
+                    tpath = conv / ".system_generated" / "logs" / "transcript.jsonl"
+                    if not tpath.is_file():
+                        continue
+                    sid = "agy:" + conv.name
+                    if sid in results:
+                        continue
+                    item = self._parse_agy_usage_file(tpath, sid)
+                    if item is not None:
+                        results[sid] = item
+            except OSError:
+                continue
+
+        # 2. Claude Code transcripts
+        claude_roots = []
+        file_accounts = getattr(self, "file_accounts", None)
+        if isinstance(file_accounts, dict):
+            for files in file_accounts.values():
+                proj = getattr(files, "projects", None)
+                if proj is not None:
+                    claude_roots.append(Path(proj))
+        default_claude = self.home / ".claude" / "projects"
+        claude_roots.append(default_claude)
+        seen_claude = set()
+        for root in claude_roots:
+            key = str(root)
+            if key in seen_claude or not root.is_dir():
+                continue
+            seen_claude.add(key)
+            try:
+                for proj in root.iterdir():
+                    if not proj.is_dir():
+                        continue
+                    for jpath in proj.glob("*.jsonl"):
+                        if not re.fullmatch(UUID_PATTERN, jpath.stem):
+                            continue
+                        sid = "claude:" + jpath.stem
+                        if sid in results:
+                            continue
+                        item = self._parse_claude_usage_file(jpath, sid)
+                        if item is not None:
+                            results[sid] = item
+            except OSError:
+                continue
+
+        return list(results.values())
+
     def create_automation_rule(self, body):
         fields = self._validate_rule_fields(body, partial=False)
         rule_id = "rule:" + uuid.uuid4().hex[:12]
@@ -21242,6 +21472,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = bridge.permissions()
                 elif path == ["automation", "rules"]:
                     result = bridge.list_automation_rules()
+                elif path == ["usage"]:
+                    result = bridge.usage_sessions()
                 elif path == ["models"] and query.get("backend") == ["codex"]:
                     with bridge.lock, bridge.codex.checked():
                         result = [{key: row[key] for key in ("model", "displayName", "inputModalities", "isDefault")}

@@ -1022,6 +1022,12 @@ class RcBridgeClient {
     ),
   );
 
+  Future<List<Map<String, dynamic>>> usageSessions() async {
+    final decoded = await request('GET', '/usage');
+    if (decoded is! List) return const [];
+    return decoded.whereType<Map>().map(bridgeObject).toList();
+  }
+
   Future<void> replyPermission(
     String id,
     BridgePermissionDecision decision, {
