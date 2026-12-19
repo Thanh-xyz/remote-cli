@@ -1065,7 +1065,13 @@ final antigravityAccountsProvider = FutureProvider.autoDispose
       );
       if (connection == null) return const [];
       try {
-        return await connection.client.antigravityAccounts();
+        final accounts = await connection.client.antigravityAccounts();
+        if (accounts.any((a) => a.active && a.loggedIn == true)) {
+          ref
+              .read(cliAuthProvider(serverId).notifier)
+              .markLoggedIn(AgentBackendId.antigravity);
+        }
+        return accounts;
       } on RcBridgeException {
         return const [];
       }

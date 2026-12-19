@@ -1333,10 +1333,15 @@ def main(argv):
                 os.execve(binary, [backend] + arguments, child_env)
             os.execv(binary, [backend] + arguments)
         session = None
-        if backend == "agy":
+        if backend == "agy" or "--fork-session" not in arguments:
+            resume_flags = ("--conversation", "--resume", "-r") if backend == "agy" else ("--resume", "-r")
             for index, word in enumerate(arguments):
-                if word == "--conversation" and index + 1 < len(arguments):
+                if word in resume_flags and index + 1 < len(arguments):
                     session = arguments[index + 1]
+                else:
+                    for flag in resume_flags:
+                        if len(flag) > 2 and word.startswith(flag + "="):
+                            session = word.split("=", 1)[1]
         return run_wrapped(backend, arguments, session=session, binary=binary, env=child_env)
     except FileNotFoundError:
         sys.stderr.write("rcc: không tìm thấy %s.\n" % backend)
