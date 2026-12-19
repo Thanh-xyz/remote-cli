@@ -49,6 +49,14 @@ class _ShellLayout extends ConsumerWidget {
     final count = ref.watch(waitingSessionCountProvider);
     void switchTab(int index) {
       FocusManager.instance.primaryFocus?.unfocus();
+      if (index == 1) {
+        final hasConnectedServer = ref
+            .read(connectionManagerProvider)
+            .values
+            .any((connection) => connection.status == ConnectionStatus.ready);
+        navigationShell.goBranch(index, initialLocation: hasConnectedServer);
+        return;
+      }
       navigationShell.goBranch(index);
       if (index == 2) {
         ref.read(usageRepositoryProvider.notifier).refresh();
