@@ -9,6 +9,7 @@ import '../../core/agents/multi_agent_client.dart';
 import '../../core/agents/agent_backend_id.dart';
 import '../../core/agents/backend_capabilities.dart';
 import '../../core/agents/cli_auth_controller.dart';
+import '../../core/agents/cli_login.dart' show CliLoginPhase;
 import '../../core/bridge/bridge_session_client.dart';
 import '../../core/bridge/models.dart';
 import '../../core/connection/connection_manager.dart';
@@ -199,6 +200,16 @@ class ChatController extends Notifier<ChatState> {
         .read(lanesControllerProvider(key.serverId))
         .lanes[key.sessionId];
     final backend = AgentBackendId.parse(key.sessionId.split(':').first);
+    if (backend != null && backend != AgentBackendId.opencode) {
+      ref.listen(
+        cliAuthProvider(key.serverId).select((map) => map[backend]?.phase),
+        (_, next) {
+          if (next == CliLoginPhase.loggedIn && state.authRequired) {
+            state = state.copyWith(authRequired: false);
+          }
+        },
+      );
+    }
     final outbox = ref.read(outboxControllerProvider(key.serverId));
     _containsImagePrompt =
         outbox.items.any(
