@@ -1327,7 +1327,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       block: item,
       timeLabel: timestamps.visibleLabel(item.parts.last.messageId),
       active:
-          state.thinking &&
+          (state.thinking ||
+              state.sessionState == AgentSessionState.running) &&
           transcript.activeBlockIndex == transcript.indices[item.id],
     ),
     ErrorTimelineItem() => Padding(
@@ -1462,7 +1463,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final timeline = transcript.items;
     final timestamps = _timestampsFor(state);
     final pendingIndicator =
-        state.thinking && timeline.lastOrNull is! TurnFooter ? 1 : 0;
+        (state.thinking || state.sessionState == AgentSessionState.running) &&
+            timeline.lastOrNull is! TurnFooter
+        ? 1
+        : 0;
     final backgroundIndicator = widget.lane.backgroundWork.active ? 1 : 0;
     final preferences = ref.watch(chatPreferencesProvider(_key));
     ref.listen(chatPreferencesProvider(_key), (before, next) {
@@ -2623,37 +2627,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                       ),
                                     ),
                                   ),
-                                ),
-                              ),
-                            if (state.busy ||
-                                state.thinking ||
-                                state.sessionState ==
-                                    AgentSessionState.running)
-                              Padding(
-                                key: const ValueKey('chat-working-indicator'),
-                                padding: const EdgeInsets.only(bottom: 6),
-                                child: Row(
-                                  children: [
-                                    CupertinoActivityIndicator(
-                                      radius: 7.5,
-                                      color: IosColors.resolve(
-                                        IosColors.accent,
-                                        context,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Text(
-                                      'Agent đang làm việc…',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w500,
-                                        color: IosColors.resolve(
-                                          IosColors.secondaryLabel,
-                                          context,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
                                 ),
                               ),
                             if (_speech.state.isListening)

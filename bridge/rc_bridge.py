@@ -15330,20 +15330,36 @@ class Bridge:
             if stopped:
                 session.update(status="idle", state="stopped", liveOnTerminal=False)
             if self.agy.cached_statuses().get(native) == "active" and not stopped:
-                session.update(status="active", state="running", liveOnTerminal=True)
+                t_state = self._antigravity_transcript_state(native)
+                if t_state == "running":
+                    session.update(status="busy", state="running", liveOnTerminal=True)
+                elif t_state == "waiting":
+                    session.update(status="active", state="waiting", liveOnTerminal=True)
+                elif t_state == "idle":
+                    session.update(status="idle", state="finished", liveOnTerminal=True)
+                else:
+                    session.update(status="active", state="running", liveOnTerminal=True)
             elif not stopped and self.terminal_queue.find(session) is not None:
                 session["liveOnTerminal"] = True
+                t_state = self._antigravity_transcript_state(native)
+                if t_state == "running":
+                    session.update(status="busy", state="running")
+                elif t_state == "waiting":
+                    session.update(status="active", state="waiting")
+                elif t_state == "idle":
+                    session.update(status="idle", state="finished")
             last_model = self.agy.last_transcript_model(native)
             if last_model:
                 session["model"] = last_model
         external = self.process_live.get(sid)
         if external and (not signal_row or external["liveKind"] == "headless"):
-            if session.get("backend") == "claude" and external["liveKind"] != "headless":
+            if session.get("backend") in ("claude", "antigravity") and external["liveKind"] != "headless":
                 # A live interactive PID proves ownership, not an active turn.
                 # Keep job/transcript state; recent writes below cover streaming.
                 session.update({key: value for key, value in external.items()
                                 if key not in ("backend", "status", "state")})
-                session["status"] = "active" if session.get("state") in ("running", "waiting") else "idle"
+                if session.get("backend") == "claude":
+                    session["status"] = "active" if session.get("state") in ("running", "waiting") else "idle"
             else:
                 session.update({key: value for key, value in external.items() if key != "backend"})
             if external["liveKind"] == "headless" and session["origin"] not in ("app", "desktop"):
@@ -15407,6 +15423,51 @@ class Bridge:
             return path is not None and time.time() - path.stat().st_mtime < 10
         except OSError:
             return False
+
+    def _antigravity_transcript_state(self, native):
+        """Return 'running', 'waiting', or 'idle' from the Antigravity transcript."""
+        if not native or not re.fullmatch(UUID_PATTERN, native):
+            return None
+        path = (self.home / ".gemini" / "antigravity-cli" / "brain" /
+                native / ".system_generated" / "logs" / "transcript.jsonl")
+        try:
+            size = path.stat().st_size
+            if size <= 0:
+                return "idle"
+            with path.open("rb") as stream:
+                stream.seek(max(0, size - 32768))
+                lines = stream.read().splitlines()
+        except OSError:
+            return None
+        for raw in reversed(lines):
+            if not raw.strip():
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            kind = entry.get("type")
+            if kind == "USER_INPUT":
+                return "running"
+            if kind in ("TOOL_RESULT", "TOOL_RESPONSE"):
+                return "running"
+            if kind == "PLANNER_RESPONSE":
+                calls = entry.get("tool_calls") or entry.get("toolCalls") or []
+                if isinstance(calls, list) and calls:
+                    for call in calls:
+                        if isinstance(call, dict) and call.get("name") == "ask_question":
+                            return "waiting"
+                    return "running"
+                content = entry.get("content")
+                if isinstance(content, str) and content.strip():
+                    return "idle"
+                thought = entry.get("thought")
+                if isinstance(thought, str) and thought.strip():
+                    return "running"
+                return "idle"
+        return "idle"
 
     def antigravity_transcript_busy(self, session):
         native = self.agy.conversation(session["id"])
