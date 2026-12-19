@@ -18343,6 +18343,9 @@ class Bridge:
                 aid = body.get("account", self.selected_account)
                 self.require_session_account(aid)
                 session = self.scoped_session(session, aid)
+            elif backend == "antigravity":
+                agy_store = getattr(self, "agy_accounts", None)
+                session["account"] = body.get("account") or (agy_store.active_id() if agy_store else "default")
             # The session and its request identity are one durable transaction.
             # A retry waits for the first request, even if its response was lost.
             self.db.execute("SAVEPOINT session_create")
@@ -19205,11 +19208,50 @@ class Bridge:
         cache[ckey] = item
         return item
 
+    def _usage_session_accounts(self):
+        mapping = {}
+        try:
+            with self.lock:
+                rows = self.db.execute("SELECT id, value FROM sessions").fetchall()
+        except (sqlite3.Error, AttributeError):
+            return mapping
+        for sid, raw in rows:
+            try:
+                val = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(val, dict):
+                continue
+            aid = val.get("account")
+            if isinstance(aid, str) and aid:
+                mapping[sid] = aid
+                native = val.get("nativeId")
+                if isinstance(native, str) and native:
+                    backend = val.get("backend")
+                    if backend == "antigravity":
+                        mapping["agy:" + native] = aid
+                    elif backend == "claude":
+                        mapping["claude:" + native] = aid
+        return mapping
+
     def usage_sessions(self):
         """Aggregates token usage across Antigravity and Claude Code transcripts."""
         results = {}
+        session_accounts = self._usage_session_accounts()
+
         # 1. Antigravity transcripts (default + account overlays)
-        brain_roots = [self.home / ".gemini" / "antigravity-cli" / "brain"]
+        agy_labels = {}
+        agy_store = getattr(self, "agy_accounts", None)
+        if agy_store is not None:
+            try:
+                for row in agy_store.entries():
+                    if isinstance(row, dict) and row.get("id"):
+                        agy_labels[row["id"]] = row.get("label") or row["id"]
+            except OSError:
+                pass
+        default_brain = self.home / ".gemini" / "antigravity-cli" / "brain"
+        default_brain_real = str(default_brain.resolve()) if default_brain.exists() else str(default_brain)
+        brain_roots = [(default_brain, None)]
         for overlay_root in (
             self.home / ".config" / "remote-cli" / "antigravity-accounts",
             self.home / ".local" / "share" / "remote-cli" / "antigravity-accounts",
@@ -19219,12 +19261,14 @@ class Bridge:
                     for child in overlay_root.iterdir():
                         cand = child / ".gemini" / "antigravity-cli" / "brain"
                         if cand.is_dir():
-                            brain_roots.append(cand)
+                            cand_real = str(cand.resolve())
+                            overlay_aid = None if cand_real == default_brain_real else child.name
+                            brain_roots.append((cand, overlay_aid))
                 except OSError:
                     pass
         seen_brain = set()
-        for root in brain_roots:
-            key = str(root)
+        for root, overlay_aid in brain_roots:
+            key = str(root.resolve()) if root.exists() else str(root)
             if key in seen_brain or not root.is_dir():
                 continue
             seen_brain.add(key)
@@ -19240,26 +19284,38 @@ class Bridge:
                         continue
                     item = self._parse_agy_usage_file(tpath, sid)
                     if item is not None:
-                        results[sid] = item
+                        aid = overlay_aid or session_accounts.get(sid) or "default"
+                        label = agy_labels.get(aid) or ("Mặc định" if aid == "default" else aid)
+                        results[sid] = {
+                            **item,
+                            "account": {
+                                "id": f"antigravity:{aid}",
+                                "label": f"Antigravity · {label}",
+                                "backend": "antigravity",
+                            },
+                        }
             except OSError:
                 continue
 
         # 2. Claude Code transcripts
         claude_roots = []
+        accounts_map = getattr(self, "accounts", None) or {}
         file_accounts = getattr(self, "file_accounts", None)
         if isinstance(file_accounts, dict):
-            for files in file_accounts.values():
+            for aid, files in file_accounts.items():
                 proj = getattr(files, "projects", None)
                 if proj is not None:
-                    claude_roots.append(Path(proj))
+                    claude_roots.append((Path(proj), aid))
+        default_aid = getattr(self, "default_account", "default")
         default_claude = self.home / ".claude" / "projects"
-        claude_roots.append(default_claude)
+        claude_roots.append((default_claude, default_aid))
         seen_claude = set()
-        for root in claude_roots:
-            key = str(root)
+        for root, aid in claude_roots:
+            key = str(root.resolve()) if root.exists() else str(root)
             if key in seen_claude or not root.is_dir():
                 continue
             seen_claude.add(key)
+            label = (accounts_map.get(aid) or {}).get("label") or ("Mặc định" if aid == "default" else aid)
             try:
                 for proj in root.iterdir():
                     if not proj.is_dir():
@@ -19272,7 +19328,14 @@ class Bridge:
                             continue
                         item = self._parse_claude_usage_file(jpath, sid)
                         if item is not None:
-                            results[sid] = item
+                            results[sid] = {
+                                **item,
+                                "account": {
+                                    "id": f"claude:{aid}",
+                                    "label": f"Claude · {label}",
+                                    "backend": "claude",
+                                },
+                            }
             except OSError:
                 continue
 

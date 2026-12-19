@@ -29,6 +29,7 @@ import '../../core/bridge/models.dart'
 import '../../core/outbox/outbox_controller.dart';
 import '../../core/connection/connection_status_widgets.dart';
 import '../../core/opencode/chat_models.dart';
+import '../../core/opencode/onboarding_models.dart' show ProviderModelInfo;
 import '../../core/opencode/opencode_client.dart' show ContextCompactionOutcome;
 import '../../core/preview/port_parser.dart';
 import '../../core/preview/port_preview_manager.dart';
@@ -1519,6 +1520,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final incoming = handoffData?.incoming(widget.serverId, widget.lane.id);
     final transferring =
         (handoff?.transferring ?? false) || incoming?.accepted == false;
+    final activeModelId =
+        (preferences.model ??
+                state.lastModel ??
+                state.sessionChatModel ??
+                state.options.defaultModel)
+            ?.modelId ??
+        widget.lane.model;
     final decision =
         (widget.lane.backend == AgentBackendId.opencode
             ? handoff?.decision
@@ -1526,6 +1534,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         const HandoffPolicy().evaluate(
           contextTokens: lastUsage(state.messages)?.contextTokens ?? 0,
           turns: 0,
+          model: _estimatedContextModel(widget.lane.backend, activeModelId),
           busy: state.busy,
           settings: handoffData?.settings ?? const HandoffSettings(),
         );
@@ -1914,6 +1923,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   builder: (dialogContext) => CupertinoAlertDialog(
                                     title: const Text('Context của lane'),
                                     content: Text(
+                                      '${decision.contextLimit > 0 && (widget.lane.backend == AgentBackendId.opencode || lastUsage(state.messages) != null) ? 'Đã dùng ${((decision.contextTokens / decision.contextLimit).clamp(0.0, 1.0) * 100).round()}% (${tokenLabel(decision.contextTokens)} / ${tokenLabel(decision.contextLimit)}).\n' : ''}'
                                       '${decision.reason.isEmpty ? 'Theo dõi input + cache đọc/ghi của lượt gần nhất.' : decision.reason}\n'
                                       '${widget.lane.backend == AgentBackendId.opencode ? 'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo.' : 'Chọn tài khoản/CLI đích để bàn giao khi phiên rảnh.'} Không ngắt agent đang chạy.'
                                       '${capabilities.compact ? '\nNén context trong phiên hiện tại khi bạn bấm Nén.' : '\n${capabilities.compactReason ?? 'CLI chưa hỗ trợ nén context.'}'}',
@@ -2911,6 +2921,33 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
 }
 
 enum _ImagePickSource { gallery, camera, clipboard }
+
+ProviderModelInfo? _estimatedContextModel(
+  AgentBackendId backend,
+  String? modelId,
+) {
+  final normalized = (modelId ?? '').toLowerCase();
+  final int limit;
+  if (normalized.contains('1m')) {
+    limit = 1000000;
+  } else if (backend == AgentBackendId.antigravity ||
+      normalized.contains('gemini')) {
+    limit = 1000000;
+  } else if (backend == AgentBackendId.claude ||
+      normalized.contains('claude')) {
+    limit = 200000;
+  } else if (backend == AgentBackendId.codex ||
+      normalized.contains('gpt') ||
+      normalized.contains('codex') ||
+      normalized.startsWith('o3') ||
+      normalized.startsWith('o4')) {
+    limit = 200000;
+  } else {
+    return null;
+  }
+  final id = modelId ?? backend.name;
+  return ProviderModelInfo(id: id, name: id, contextLimit: limit);
+}
 
 class _ChatUpgradeBanner extends StatelessWidget {
   const _ChatUpgradeBanner({
