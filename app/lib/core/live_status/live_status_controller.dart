@@ -48,6 +48,7 @@ class LiveStatusController {
   LiveStatusSummary _latest = LiveStatusSummary.empty;
   LiveStatusSummary? _lastSent;
   DateTime? _lastSentAt;
+  final Map<String, DateTime> _runningStartedAt = {};
 
   Timer? _throttleTimer;
   Timer? _idleEndTimer;
@@ -106,7 +107,48 @@ class LiveStatusController {
     });
   }
 
-  Future<void> onSummaryChanged(LiveStatusSummary next) {
+  /// Normalizes each running lane's `startedAt` onto the local device clock
+  /// when the lane first enters `running`, preventing PC↔iPhone clock skew and
+  /// avoiding timer resets whenever `updatedAt` changes mid-turn.
+  LiveStatusSummary _withLocalRunningTimers(LiveStatusSummary summary) {
+    final activeRunningKeys = <String>{};
+    final now = _clock();
+    final updatedLanes = <LiveLaneItem>[];
+    for (final lane in summary.lanes) {
+      final key = '${lane.serverId}:${lane.sessionId}';
+      if (lane.phase == LiveLanePhase.running) {
+        activeRunningKeys.add(key);
+        final started = _runningStartedAt.putIfAbsent(key, () => now);
+        updatedLanes.add(
+          LiveLaneItem(
+            serverId: lane.serverId,
+            sessionId: lane.sessionId,
+            title: lane.title,
+            project: lane.project,
+            cli: lane.cli,
+            phase: lane.phase,
+            startedAt: started,
+            detail: lane.detail,
+            deepLink: lane.deepLink,
+          ),
+        );
+      } else {
+        updatedLanes.add(lane);
+      }
+    }
+    _runningStartedAt.removeWhere((k, _) => !activeRunningKeys.contains(k));
+    return LiveStatusSummary(
+      running: summary.running,
+      waiting: summary.waiting,
+      errored: summary.errored,
+      doneRecently: summary.doneRecently,
+      connectionState: summary.connectionState,
+      lanes: updatedLanes,
+    );
+  }
+
+  Future<void> onSummaryChanged(LiveStatusSummary incoming) {
+    final next = _withLocalRunningTimers(incoming);
     final previous = _latest;
     _latest = next;
 
