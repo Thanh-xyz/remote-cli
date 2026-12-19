@@ -533,6 +533,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             data == null ? null : () => _chooseRatio(summary),
           ),
           _value(
+            'context-meter-mode',
+            'Hiển thị % context',
+            settings.contextMeterMode == ContextMeterMode.fixedBudget
+                ? 'Cố định (${tokenLabel(summary.budget)})'
+                : 'Theo /context (PC)',
+            () => _chooseContextMeterMode(settings, summary),
+          ),
+          _value(
             'handoff-budget',
             'Ngân sách context',
             tokenLabel(summary.budget),
@@ -601,6 +609,47 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ],
       ),
     ];
+  }
+
+  Future<void> _chooseContextMeterMode(
+    AppSettings settings,
+    HandoffSettings summary,
+  ) async {
+    final chosen = await showCupertinoModalPopup<ContextMeterMode>(
+      context: context,
+      builder: (context) => CupertinoActionSheet(
+        title: const Text('Cách tính % context cạnh model'),
+        message: const Text(
+          'Chọn xem % theo cửa sổ model giống lệnh /context trên PC, hoặc theo mức token cố định ở mục Ngân sách context.',
+        ),
+        actions: [
+          CupertinoActionSheetAction(
+            onPressed: () =>
+                Navigator.pop(context, ContextMeterMode.modelWindow),
+            child: Text(
+              'Theo /context của PC (cửa sổ model)${settings.contextMeterMode == ContextMeterMode.modelWindow ? ' ✓' : ''}',
+            ),
+          ),
+          CupertinoActionSheetAction(
+            onPressed: () =>
+                Navigator.pop(context, ContextMeterMode.fixedBudget),
+            child: Text(
+              'Theo mức cố định (${tokenLabel(summary.budget)})${settings.contextMeterMode == ContextMeterMode.fixedBudget ? ' ✓' : ''}',
+            ),
+          ),
+        ],
+        cancelButton: CupertinoActionSheetAction(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Huỷ'),
+        ),
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    await _save(
+      () => ref
+          .read(settingsControllerProvider.notifier)
+          .setContextMeterMode(chosen),
+    );
   }
 
   Future<void> _chooseRatio(HandoffSettings settings) async {

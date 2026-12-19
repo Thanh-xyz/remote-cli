@@ -370,6 +370,14 @@ class RcBridgeClient {
     return bridgeList(decoded, AntigravityAccount.fromJson);
   }
 
+  Future<AntigravityAccountQuota> antigravityAccountUsage(String id) async {
+    final decoded = await request(
+      'GET',
+      '/antigravity/accounts/${Uri.encodeComponent(id)}/usage',
+    );
+    return AntigravityAccountQuota.fromJson(bridgeObject(decoded));
+  }
+
   Future<AntigravityAccount> addAntigravityAccount(String label) async =>
       AntigravityAccount.fromJson(
         bridgeObject(

@@ -41,6 +41,7 @@ import '../../ui/theme/ios_theme.dart';
 import '../../ui/shell/session_selection.dart';
 import '../servers/server_repository.dart';
 import '../servers/cli_login_steps.dart';
+import '../settings/app_settings.dart' show ContextMeterMode;
 import '../settings/settings_controller.dart';
 import '../lanes/lane_state.dart';
 import '../lanes/bridge_connection_provider.dart';
@@ -1579,6 +1580,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final incoming = handoffData?.incoming(widget.serverId, widget.lane.id);
     final transferring =
         (handoff?.transferring ?? false) || incoming?.accepted == false;
+    final contextMeterMode =
+        ref
+            .watch(settingsControllerProvider)
+            .asData
+            ?.value
+            .contextMeterMode ??
+        ContextMeterMode.modelWindow;
+    final useFixedBudget = contextMeterMode == ContextMeterMode.fixedBudget;
+    final contextBudget = handoffData?.settings.budget ?? 150000;
     final activeModelId =
         (preferences.model ??
                 state.lastModel ??
@@ -1597,6 +1607,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
           busy: state.busy,
           settings: handoffData?.settings ?? const HandoffSettings(),
         );
+    final displayContextLimit = useFixedBudget && contextBudget > 0
+        ? contextBudget
+        : decision.contextLimit;
     final serverConnection = ref.watch(
       connectionManagerProvider.select(
         (connections) =>
@@ -1972,17 +1985,18 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                               child: ChatContextControl(
                                 decision: decision,
                                 compacting: state.compacting,
+                                useFixedBudget: useFixedBudget,
                                 usageKnown:
                                     widget.lane.backend ==
                                         AgentBackendId.opencode ||
                                     lastUsage(state.messages) != null,
-                                budget: handoffData?.settings.budget ?? 150000,
+                                budget: contextBudget,
                                 onTap: () => showCupertinoDialog<void>(
                                   context: context,
                                   builder: (dialogContext) => CupertinoAlertDialog(
                                     title: const Text('Context của lane'),
                                     content: Text(
-                                      '${decision.contextLimit > 0 && (widget.lane.backend == AgentBackendId.opencode || lastUsage(state.messages) != null) ? 'Đã dùng ${((decision.contextTokens / decision.contextLimit).clamp(0.0, 1.0) * 100).round()}% (${tokenLabel(decision.contextTokens)} / ${tokenLabel(decision.contextLimit)}).\n' : ''}'
+                                      '${displayContextLimit > 0 && (widget.lane.backend == AgentBackendId.opencode || lastUsage(state.messages) != null) ? 'Đã dùng ${((decision.contextTokens / displayContextLimit).clamp(0.0, 1.0) * 100).round()}% (${tokenLabel(decision.contextTokens)} / ${tokenLabel(displayContextLimit)}${useFixedBudget ? ' cố định' : ''}).\n' : ''}'
                                       '${decision.reason.isEmpty ? 'Theo dõi input + cache đọc/ghi của lượt gần nhất.' : decision.reason}\n'
                                       '${widget.lane.backend == AgentBackendId.opencode ? 'Tự chuyển sau khi lane rảnh và bạn gửi tin tiếp theo.' : 'Chọn tài khoản/CLI đích để bàn giao khi phiên rảnh.'} Không ngắt agent đang chạy.'
                                       '${capabilities.compact ? '\nNén context trong phiên hiện tại khi bạn bấm Nén.' : '\n${capabilities.compactReason ?? 'CLI chưa hỗ trợ nén context.'}'}',

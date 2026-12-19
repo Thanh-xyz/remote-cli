@@ -635,6 +635,7 @@ class _ClaudeAccountLoginState extends ConsumerState<_ClaudeAccountLogin> {
       account: account,
       lastVisible: widget.lastVisible,
       working: widget.working || (_showLogin && _flow?.state.busy == true),
+      onViewLimit: () => _showClaudeLimitDialog(context, account),
       onLogin: ssh == null ? null : _startLogin,
       onLogout: widget.onLogout,
       onHide: widget.onHide,
@@ -1527,6 +1528,31 @@ class _AntigravityAccountTileState
                     width: 18,
                     height: 18,
                     child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                else
+                  PopupMenuButton<String>(
+                    key: ValueKey('agy-account-menu-${account.id}'),
+                    tooltip: 'Tuỳ chọn tài khoản ${account.label}',
+                    icon: const Icon(Icons.more_vert),
+                    onSelected: (value) {
+                      if (value == 'limit') {
+                        showModalBottomSheet<void>(
+                          context: context,
+                          isScrollControlled: true,
+                          showDragHandle: true,
+                          builder: (_) => _AntigravityQuotaSheet(
+                            serverId: widget.serverId,
+                            account: account,
+                          ),
+                        );
+                      }
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem<String>(
+                        value: 'limit',
+                        child: Text('Xem giới hạn (Limit)'),
+                      ),
+                    ],
                   ),
               ],
             ),
@@ -1566,6 +1592,270 @@ class _AntigravityAccountTileState
               ),
             ],
           ],
+        ),
+      ),
+    );
+  }
+}
+
+Future<void> _showClaudeLimitDialog(
+  BuildContext context,
+  BridgeAccount account,
+) {
+  final limit = account.limit;
+  final reset = limit?.resetsAt?.toLocal();
+  final resetText = reset == null ? null : _formatResetTime(reset);
+  final statusText = limit?.blocked == true
+      ? 'Đang hết limit'
+      : limit?.warning == true
+      ? 'Sắp hết limit'
+      : 'Bình thường (chưa chạm giới hạn)';
+  return showDialog<void>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: Text('Giới hạn · ${account.label}'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (account.email != null) Text('Tài khoản: ${account.email}'),
+          if (account.plan != null && account.plan!.isNotEmpty)
+            Text('Gói: ${account.plan}'),
+          const SizedBox(height: 8),
+          Text('Trạng thái: $statusText'),
+          if (limit?.scope != null && limit!.scope!.isNotEmpty)
+            Text('Phạm vi: ${limit.scope}'),
+          if (resetText != null) Text('Làm mới lúc: $resetText'),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext),
+          child: const Text('Đóng'),
+        ),
+      ],
+    ),
+  );
+}
+
+String _formatResetTime(DateTime local) {
+  final hh = local.hour.toString().padLeft(2, '0');
+  final mm = local.minute.toString().padLeft(2, '0');
+  final dd = local.day.toString().padLeft(2, '0');
+  final mo = local.month.toString().padLeft(2, '0');
+  final now = DateTime.now();
+  if (local.year == now.year && local.month == now.month && local.day == now.day) {
+    return 'Hôm nay $hh:$mm';
+  }
+  return '$dd/$mo $hh:$mm';
+}
+
+class _AntigravityQuotaSheet extends ConsumerStatefulWidget {
+  const _AntigravityQuotaSheet({
+    required this.serverId,
+    required this.account,
+  });
+
+  final String serverId;
+  final AntigravityAccount account;
+
+  @override
+  ConsumerState<_AntigravityQuotaSheet> createState() =>
+      _AntigravityQuotaSheetState();
+}
+
+class _AntigravityQuotaSheetState
+    extends ConsumerState<_AntigravityQuotaSheet> {
+  AntigravityAccountQuota? _quota;
+  String? _error;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final connection = await ref.read(
+        bridgeTransportProvider(widget.serverId).future,
+      );
+      if (connection == null) {
+        throw StateError('Bridge chưa kết nối.');
+      }
+      final quota = await connection.client.antigravityAccountUsage(
+        widget.account.id,
+      );
+      if (!mounted) return;
+      setState(() {
+        _quota = quota;
+        _loading = false;
+      });
+    } on RcBridgeException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _error = error.message;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'Không tải được giới hạn của tài khoản này.';
+        _loading = false;
+      });
+    }
+  }
+
+  String _bucketTitle(AntigravityQuotaBucket bucket) {
+    if (bucket.window == '5h') return 'Giới hạn 5 giờ còn lại';
+    if (bucket.window == 'weekly') return 'Giới hạn tuần còn lại';
+    return bucket.name.isNotEmpty ? bucket.name : bucket.id;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final account = widget.account;
+    final quota = _quota;
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Giới hạn · ${account.label}',
+                          style: theme.textTheme.titleMedium,
+                        ),
+                        if (account.email != null)
+                          Text(
+                            account.email!,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Tải lại',
+                    onPressed: _loading ? null : _load,
+                    icon: const Icon(Icons.refresh),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (_loading)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 24),
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              else if (_error != null)
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      _error!,
+                      style: TextStyle(color: theme.colorScheme.error),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton.tonal(
+                      onPressed: _load,
+                      child: const Text('Thử lại'),
+                    ),
+                  ],
+                )
+              else if (quota == null || quota.groups.isEmpty)
+                Text(
+                  quota?.summary.isNotEmpty == true
+                      ? quota!.summary
+                      : 'Chưa có dữ liệu giới hạn cho tài khoản này.',
+                )
+              else
+                for (final group in quota.groups) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8, bottom: 6),
+                    child: Text(
+                      group.name,
+                      style: theme.textTheme.titleSmall,
+                    ),
+                  ),
+                  for (final bucket in group.buckets) ...[
+                    Builder(
+                      builder: (context) {
+                        final frac = (bucket.remainingFraction ?? 0.0).clamp(
+                          0.0,
+                          1.0,
+                        );
+                        final pct = (frac * 100).round();
+                        final barColor = pct <= 15
+                            ? theme.colorScheme.error
+                            : pct <= 35
+                            ? Colors.orange.shade700
+                            : Colors.green.shade600;
+                        final reset = bucket.resetTime?.toLocal();
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      _bucketTitle(bucket),
+                                      style: theme.textTheme.bodyMedium,
+                                    ),
+                                  ),
+                                  Text(
+                                    '$pct%',
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                      color: barColor,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: LinearProgressIndicator(
+                                  value: frac,
+                                  minHeight: 6,
+                                  color: barColor,
+                                ),
+                              ),
+                              if (reset != null) ...[
+                                const SizedBox(height: 3),
+                                Text(
+                                  'Làm mới: ${_formatResetTime(reset)}',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ],
+            ],
+          ),
         ),
       ),
     );

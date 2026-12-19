@@ -11952,6 +11952,69 @@ class Bridge:
         with ThreadPoolExecutor(max_workers=min(4, max(1, len(entries)))) as pool:
             return list(pool.map(probe, entries))
 
+    def antigravity_account_usage(self, aid):
+        entries = {row["id"]: row for row in self.agy_accounts.entries()}
+        if aid not in entries:
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Antigravity.")
+        binary = self.agy.binary
+        if not binary:
+            raise ApiError(503, "agy_missing", "Không tìm thấy Antigravity; hãy cài agy.")
+        env = self.agy_accounts.env_for(aid, self.agy.base_env)
+        probe_env = {**env, "BROWSER": "false", "NO_COLOR": "1"}
+        try:
+            proc = subprocess.run(
+                [binary, "usage", "--json"],
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise ApiError(503, "usage_failed", "Không tải được giới hạn của tài khoản Antigravity.") from None
+        raw_out = (proc.stdout or "").strip()
+        raw_err = (proc.stderr or "").strip()
+        if auth_required(raw_out + "\n" + raw_err, "antigravity"):
+            raise ApiError(401, "auth_required", "Tài khoản Antigravity này chưa đăng nhập.")
+        data = None
+        if raw_out:
+            try:
+                data = json.loads(raw_out)
+            except ValueError:
+                data = None
+        if not isinstance(data, dict):
+            if proc.returncode != 0:
+                raise ApiError(503, "usage_failed", "Không đọc được giới hạn của tài khoản Antigravity.")
+            return {"accountId": aid, "groups": [], "summary": raw_out}
+        cmd = data.get("command") if isinstance(data.get("command"), dict) else {}
+        cmd_data = cmd.get("data") if isinstance(cmd.get("data"), dict) else {}
+        groups = []
+        for group in cmd_data.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            buckets = []
+            for bucket in group.get("buckets") or []:
+                if not isinstance(bucket, dict):
+                    continue
+                frac = bucket.get("remaining_fraction")
+                buckets.append({
+                    "id": str(bucket.get("id") or ""),
+                    "name": str(bucket.get("name") or ""),
+                    "window": str(bucket.get("window") or ""),
+                    "remainingFraction": float(frac) if isinstance(frac, (int, float)) else None,
+                    "resetTime": bucket.get("reset_time") if isinstance(bucket.get("reset_time"), str) else None,
+                    "description": bucket.get("description") if isinstance(bucket.get("description"), str) else None,
+                })
+            groups.append({
+                "name": str(group.get("name") or ""),
+                "description": group.get("description") if isinstance(group.get("description"), str) else None,
+                "buckets": buckets,
+            })
+        return {
+            "accountId": aid,
+            "groups": groups,
+            "summary": data.get("response") if isinstance(data.get("response"), str) else "",
+        }
+
     def add_antigravity_account(self, body):
         if not isinstance(body, dict):
             raise ApiError(400, "invalid_request", "Dữ liệu tài khoản không hợp lệ.")
@@ -21642,6 +21705,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == ["antigravity", "accounts"]:
                     result = bridge.list_antigravity_accounts(
                         refresh=query.get("refresh") == ["1"], check_auth=query.get("auth") != ["false"])
+                elif len(path) == 4 and path[0] == "antigravity" and path[1] == "accounts" and path[3] == "usage":
+                    result = bridge.antigravity_account_usage(path[2])
                 elif path == ["sessions"]:
                     try:
                         limit = int(query.get("limit", ["200"])[0])

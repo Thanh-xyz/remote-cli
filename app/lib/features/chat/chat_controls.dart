@@ -71,6 +71,7 @@ class ChatContextControl extends StatelessWidget {
     required this.onTap,
     this.usageKnown = true,
     this.compacting = false,
+    this.useFixedBudget = false,
   });
 
   final HandoffDecision decision;
@@ -78,12 +79,15 @@ class ChatContextControl extends StatelessWidget {
   final VoidCallback onTap;
   final bool usageKnown;
   final bool compacting;
+  final bool useFixedBudget;
 
   @override
   Widget build(BuildContext context) {
     final showWarning = decision.needed || decision.warning;
-    final knownWindow = decision.contextLimit > 0;
-    final limit = knownWindow ? decision.contextLimit : budget;
+    final knownWindow = useFixedBudget ? budget > 0 : decision.contextLimit > 0;
+    final limit = useFixedBudget
+        ? (budget > 0 ? budget : decision.contextLimit)
+        : (decision.contextLimit > 0 ? decision.contextLimit : budget);
     final fraction = limit > 0
         ? (decision.contextTokens / limit).clamp(0.0, 1.0)
         : 0.0;

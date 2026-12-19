@@ -199,6 +199,78 @@ class BridgeAccountLimit {
   final DateTime? resetsAt;
 }
 
+class AntigravityQuotaBucket {
+  const AntigravityQuotaBucket({
+    required this.id,
+    required this.name,
+    required this.window,
+    this.remainingFraction,
+    this.resetTime,
+    this.description,
+  });
+
+  AntigravityQuotaBucket.fromJson(Map<String, dynamic> json)
+    : id = (json['id'] as String?) ?? '',
+      name = (json['name'] as String?) ?? '',
+      window = (json['window'] as String?) ?? '',
+      remainingFraction = (json['remainingFraction'] as num?)?.toDouble(),
+      resetTime = json['resetTime'] is String
+          ? DateTime.tryParse(json['resetTime'] as String)
+          : null,
+      description = json['description'] as String?;
+
+  final String id;
+  final String name;
+  final String window;
+  final double? remainingFraction;
+  final DateTime? resetTime;
+  final String? description;
+}
+
+class AntigravityQuotaGroup {
+  const AntigravityQuotaGroup({
+    required this.name,
+    this.description,
+    this.buckets = const [],
+  });
+
+  AntigravityQuotaGroup.fromJson(Map<String, dynamic> json)
+    : name = (json['name'] as String?) ?? '',
+      description = json['description'] as String?,
+      buckets = [
+        if (json['buckets'] is List)
+          for (final item in json['buckets'] as List)
+            if (item is Map)
+              AntigravityQuotaBucket.fromJson(Map<String, dynamic>.from(item)),
+      ];
+
+  final String name;
+  final String? description;
+  final List<AntigravityQuotaBucket> buckets;
+}
+
+class AntigravityAccountQuota {
+  const AntigravityAccountQuota({
+    required this.accountId,
+    this.groups = const [],
+    this.summary = '',
+  });
+
+  AntigravityAccountQuota.fromJson(Map<String, dynamic> json)
+    : accountId = (json['accountId'] as String?) ?? '',
+      groups = [
+        if (json['groups'] is List)
+          for (final item in json['groups'] as List)
+            if (item is Map)
+              AntigravityQuotaGroup.fromJson(Map<String, dynamic>.from(item)),
+      ],
+      summary = (json['summary'] as String?) ?? '';
+
+  final String accountId;
+  final List<AntigravityQuotaGroup> groups;
+  final String summary;
+}
+
 /// Which part of opening the bridge failed; shown without paths or secrets.
 enum BridgeOpenStage { ssh, bootstrap, register, tunnel, info }
 

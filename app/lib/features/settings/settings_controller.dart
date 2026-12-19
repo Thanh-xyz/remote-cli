@@ -105,4 +105,7 @@ class SettingsController extends AsyncNotifier<AppSettings> {
 
   Future<void> setHideLiveActivityTitles(bool hide) =>
       _update((current) => current.copyWith(hideLiveActivityTitles: hide));
+
+  Future<void> setContextMeterMode(ContextMeterMode mode) =>
+      _update((current) => current.copyWith(contextMeterMode: mode));
 }
