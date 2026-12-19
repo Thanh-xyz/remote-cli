@@ -6607,7 +6607,7 @@ class AgyACP:
                 try:
                     row = json.loads(line)
                     if isinstance(row, dict):
-                        if oauth_required(line):
+                        if row.get("method") != "session/update" and oauth_required(line):
                             self.rows.put(ApiError(401, "auth_required", auth_message("antigravity")))
                         else:
                             content = row.get("params", {}).get("update", {}).get("content") if isinstance(row.get("params"), dict) and isinstance(row["params"].get("update"), dict) else None
