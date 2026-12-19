@@ -6828,8 +6828,8 @@ class AntigravityAdapter:
                              "stream": False, "resume": False, "permissions": False,
                              "history": True, "permissionMode": "configured-rules", "imageInput": False,
                              "terminalQueue": True,
-                             "compact": False,
-                             "compactReason": "Antigravity chưa xác minh được lệnh nén context qua ACP/stream-json.",
+                             "compact": True,
+                             "compactReason": "Antigravity chỉ hỗ trợ /compact cho phiên đang chạy ở terminal (rcc); chưa hỗ trợ qua ACP/stream-json.",
                              "imageInputReason": "Antigravity chưa báo hỗ trợ nhận ảnh qua ACP."}
 
     def record_initialize(self, initialized):
@@ -9146,7 +9146,9 @@ class TerminalQueue:
 
     @staticmethod
     def compact_acknowledged(row):
-        """A slash command row or compact boundary proves `/compact` reached Claude."""
+        """A slash command row, checkpoint, or compact boundary proves `/compact` reached the CLI."""
+        if row.get("type") == "CHECKPOINT":
+            return True
         if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
             return True
         if row.get("type") != "user" or row.get("isSidechain"):
@@ -18557,6 +18559,15 @@ class Bridge:
         with self.lock:
             backend = self.session(sid)["backend"]
         if backend == "antigravity":
+            with self.lock:
+                session = self.session(sid)
+            terminal = self.terminal_queue.find(session)
+            if terminal:
+                return self.terminal_queue.queue_compact(session)
+            if session.get("liveOnTerminal") and session.get("liveKind") != "headless":
+                raise ApiError(409, "terminal_control_unavailable",
+                               "Phiên đang chạy trên terminal nhưng chưa gắn điều khiển rcc. "
+                               "Hãy gắn điều khiển hoặc mở lại phiên bằng `rcc agy` rồi thử nén context.")
             raise ApiError(501, "compaction_unsupported", self.agy.capabilities["compactReason"])
         if backend not in ("claude", "codex"):
             raise ApiError(501, "compaction_unsupported", "CLI chưa hỗ trợ nén context qua bridge.")

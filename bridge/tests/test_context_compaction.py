@@ -71,12 +71,23 @@ class ClaudeCompactionTest(unittest.TestCase):
                 self.assertEqual(self.request("POST", "/sessions/" + sid + "/compact", {})[0], 409)
 
     def test_antigravity_is_explicitly_disabled_without_sending_a_command(self):
-        self.assertFalse(self.bridge.agy.capabilities["compact"])
+        self.assertTrue(self.bridge.agy.capabilities["compact"])
         self.assertIn("ACP", self.bridge.agy.capabilities["compactReason"])
         with mock.patch.object(self.bridge, "inspect_session"), mock.patch.object(self.bridge, "session",
                 return_value={"id": "agy:fixture", "backend": "antigravity"}), \
+                mock.patch.object(self.bridge.terminal_queue, "find", return_value=None), \
                 mock.patch.object(self.bridge, "_prompt", side_effect=AssertionError("must not emulate compaction")):
             self.assertEqual(self.request("POST", "/sessions/agy:fixture/compact", {})[0], 501)
+
+    def test_antigravity_terminal_session_queues_compact_and_acknowledges_checkpoint(self):
+        self.assertTrue(self.bridge.terminal_queue.compact_acknowledged({"type": "CHECKPOINT", "status": "DONE"}))
+        with mock.patch.object(self.bridge, "inspect_session"), mock.patch.object(self.bridge, "session",
+                return_value={"id": "agy:fixture", "backend": "antigravity"}), \
+                mock.patch.object(self.bridge.terminal_queue, "find", return_value=("sock", {"state": "idle"})), \
+                mock.patch.object(self.bridge, "_prompt", side_effect=AssertionError("must not emulate compaction")):
+            code, value = self.request("POST", "/sessions/agy:fixture/compact", {})
+            self.assertEqual(code, 202)
+            self.assertTrue(value.get("queued"))
 
 
 class CodexCompactionTest(unittest.TestCase):
