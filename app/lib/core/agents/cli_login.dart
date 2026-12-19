@@ -609,6 +609,15 @@ class CliLoginFlow extends ChangeNotifier {
     _publish(CliLoginState(backendId: id, phase: CliLoginPhase.choosing));
   }
 
+  void markLoggedIn() {
+    if (state.phase == CliLoginPhase.loggedIn && !state.rechecking) return;
+    ++_generation;
+    _verifying = false;
+    unawaited(_stop());
+    _output.clear();
+    _publish(CliLoginState(backendId: id, phase: CliLoginPhase.loggedIn));
+  }
+
   Future<void> start() async {
     if (state.busy && state.phase != CliLoginPhase.checking) return;
     await _stop();
