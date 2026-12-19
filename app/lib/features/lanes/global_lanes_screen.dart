@@ -95,7 +95,9 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     if (_resyncing) return;
     setState(() => _resyncing = true);
     try {
-      await ref.read(connectionManagerProvider.notifier).resyncAll();
+      await ref
+          .read(connectionManagerProvider.notifier)
+          .resyncAll(force: true);
       if (!mounted) return;
       final connections = ref.read(connectionManagerProvider);
       await Future.wait([

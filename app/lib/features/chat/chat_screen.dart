@@ -982,8 +982,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     try {
       await ref
           .read(connectionManagerProvider.notifier)
-          .resync(widget.serverId);
+          .resync(widget.serverId, force: true);
       if (!mounted) return;
+      ref.invalidate(bridgeTransportProvider(widget.serverId));
       await Future.wait([
         _controller.refresh(),
         ref.read(lanesControllerProvider(widget.serverId).notifier).refresh(),
@@ -1326,7 +1327,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       block: item,
       timeLabel: timestamps.visibleLabel(item.parts.last.messageId),
       active:
-          state.thinking &&
+          (state.thinking ||
+              state.sessionState == AgentSessionState.running) &&
           transcript.activeBlockIndex == transcript.indices[item.id],
     ),
     ErrorTimelineItem() => Padding(
@@ -1461,7 +1463,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final timeline = transcript.items;
     final timestamps = _timestampsFor(state);
     final pendingIndicator =
-        state.thinking && timeline.lastOrNull is! TurnFooter ? 1 : 0;
+        (state.thinking || state.sessionState == AgentSessionState.running) &&
+            timeline.lastOrNull is! TurnFooter
+        ? 1
+        : 0;
     final backgroundIndicator = widget.lane.backgroundWork.active ? 1 : 0;
     final preferences = ref.watch(chatPreferencesProvider(_key));
     ref.listen(chatPreferencesProvider(_key), (before, next) {
@@ -2678,15 +2683,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     key: const ValueKey('chat-input'),
                                     focusNode: _inputFocus,
                                     controller: _text,
+                                    keyboardType: TextInputType.multiline,
+                                    textInputAction: TextInputAction.newline,
                                     enabled:
                                         capabilities.prompt &&
                                         !state.externalReadOnly &&
                                         !transferring &&
                                         outgoing == null,
                                     minLines: 1,
-                                    maxLines: constraints.maxHeight < 400
-                                        ? 2
-                                        : 6,
+                                    maxLines: constraints.maxHeight < 220
+                                        ? 4
+                                        : 8,
                                     style: const TextStyle(fontSize: 16),
                                     decoration: InputDecoration(
                                       hintText:
@@ -2775,17 +2782,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     busy: state.stopping,
                                     icon: Icons.stop_rounded,
                                     label: 'Dừng agent',
-                                  ),
-                                if (state.busy || state.thinking)
-                                  Padding(
-                                    padding: const EdgeInsets.only(right: 4),
-                                    child: ChatComposerButton(
-                                      key: const ValueKey('chat-working-spinner'),
-                                      label: 'Agent đang làm việc',
-                                      icon: Icons.autorenew_rounded,
-                                      busy: true,
-                                      onPressed: null,
-                                    ),
                                   ),
                                 if (queueMode)
                                   ChatComposerButton(

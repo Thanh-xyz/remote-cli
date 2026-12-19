@@ -481,7 +481,10 @@ class _ActivityLabel extends StatelessWidget {
         ),
         const SizedBox(width: 9),
         if (active) ...[
-          const CupertinoActivityIndicator(radius: 6),
+          CupertinoActivityIndicator(
+            radius: 8,
+            color: IosColors.resolve(IosColors.accent, context),
+          ),
           const SizedBox(width: 8),
         ],
         Expanded(
