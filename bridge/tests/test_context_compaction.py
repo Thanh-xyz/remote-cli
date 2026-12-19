@@ -89,6 +89,38 @@ class ClaudeCompactionTest(unittest.TestCase):
             self.assertEqual(code, 202)
             self.assertTrue(value.get("queued"))
 
+    def test_antigravity_checkpoint_ends_turn_and_renders_confirmation(self):
+        native = "11111111-1111-1111-1111-111111111111"
+        sid = "agy:" + native
+        transcript = (self.bridge.home / ".gemini" / "antigravity-cli" / "brain" /
+                      native / ".system_generated" / "logs" / "transcript.jsonl")
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text(
+            json.dumps({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-19T05:44:47Z",
+                "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>",
+            }) + "\n" +
+            json.dumps({
+                "step_index": 2,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-12-19T05:44:47Z",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        session = {"id": sid, "backend": "antigravity"}
+        self.assertEqual(self.bridge._antigravity_transcript_state(native), "idle")
+        messages = self.bridge.agy.transcript_messages(session)
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[-1]["role"], "assistant")
+        self.assertTrue(messages[-1]["turnComplete"])
+        self.assertEqual(messages[-1]["parts"][0]["text"], "Đã nén ngữ cảnh.")
+
 
 class CodexCompactionTest(unittest.TestCase):
     setUp = codex_shared.CodexSessionsTest.setUp

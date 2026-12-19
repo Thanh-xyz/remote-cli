@@ -7421,6 +7421,15 @@ class AntigravityAdapter:
                 if isinstance(entry.get("model"), str) and entry["model"]:
                     message["model"] = entry["model"]
                 rows.append(message)
+            elif kind == "CHECKPOINT" and entry.get("status") == "DONE":
+                rows.append({
+                    "id": mid,
+                    "role": "assistant",
+                    "createdAt": created,
+                    "completedAt": created,
+                    "turnComplete": True,
+                    "parts": [{"id": mid + ":t", "type": "text", "text": "Đã nén ngữ cảnh."}],
+                })
         return rows
 
     def messages(self, session, limit, before):
@@ -15465,6 +15474,8 @@ class Bridge:
             if not isinstance(entry, dict):
                 continue
             kind = entry.get("type")
+            if kind == "CHECKPOINT":
+                return "idle" if entry.get("status") == "DONE" else "running"
             if kind == "USER_INPUT":
                 return "running"
             if kind in ("TOOL_RESULT", "TOOL_RESPONSE"):
