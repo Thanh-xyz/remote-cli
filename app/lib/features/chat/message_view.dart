@@ -439,7 +439,7 @@ class TurnFooterView extends StatelessWidget {
     final usageParts = <String>[
       if (showUsage && footer.tokens > 0) '${_formatTokens(footer.tokens)} token',
       if (showUsage && footer.cost > 0) '\$${footer.cost.toStringAsFixed(5)}',
-      if (durationLabel != null) durationLabel,
+      ?durationLabel,
     ];
     final usageLabel = usageParts.isEmpty ? null : usageParts.join(' · ');
     return Column(
