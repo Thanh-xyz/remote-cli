@@ -2625,6 +2625,37 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                   ),
                                 ),
                               ),
+                            if (state.busy ||
+                                state.thinking ||
+                                state.sessionState ==
+                                    AgentSessionState.running)
+                              Padding(
+                                key: const ValueKey('chat-working-indicator'),
+                                padding: const EdgeInsets.only(bottom: 6),
+                                child: Row(
+                                  children: [
+                                    CupertinoActivityIndicator(
+                                      radius: 7.5,
+                                      color: IosColors.resolve(
+                                        IosColors.accent,
+                                        context,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      'Agent đang làm việc…',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w500,
+                                        color: IosColors.resolve(
+                                          IosColors.secondaryLabel,
+                                          context,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             if (_speech.state.isListening)
                               VoiceListeningBar(
                                 state: _speech.state,
@@ -2679,15 +2710,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     key: const ValueKey('chat-input'),
                                     focusNode: _inputFocus,
                                     controller: _text,
+                                    keyboardType: TextInputType.multiline,
+                                    textInputAction: TextInputAction.newline,
                                     enabled:
                                         capabilities.prompt &&
                                         !state.externalReadOnly &&
                                         !transferring &&
                                         outgoing == null,
                                     minLines: 1,
-                                    maxLines: constraints.maxHeight < 400
-                                        ? 2
-                                        : 6,
+                                    maxLines: constraints.maxHeight < 220
+                                        ? 4
+                                        : 8,
                                     style: const TextStyle(fontSize: 16),
                                     decoration: InputDecoration(
                                       hintText:
@@ -2776,55 +2809,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                     busy: state.stopping,
                                     icon: Icons.stop_rounded,
                                     label: 'Dừng agent',
-                                  ),
-                                if (state.busy ||
-                                    state.thinking ||
-                                    state.sessionState ==
-                                        AgentSessionState.running ||
-                                    ref.watch(
-                                      lanesControllerProvider(
-                                        widget.serverId,
-                                      ).select((lanesState) {
-                                        final l =
-                                            lanesState.lanes[widget.lane.id];
-                                        return l != null &&
-                                            l.isRunning &&
-                                            !l.isWaiting;
-                                      }),
-                                    ))
-                                  Padding(
-                                    padding: const EdgeInsets.only(right: 4),
-                                    child: Tooltip(
-                                      message: 'Agent đang làm việc',
-                                      child: Container(
-                                        key: const ValueKey(
-                                          'chat-working-spinner',
-                                        ),
-                                        width: 36,
-                                        height: 36,
-                                        decoration: BoxDecoration(
-                                          shape: BoxShape.circle,
-                                          color: IosColors.resolve(
-                                            IosColors.accent,
-                                            context,
-                                          ).withValues(alpha: 0.16),
-                                          border: Border.all(
-                                            color: IosColors.resolve(
-                                              IosColors.accent,
-                                              context,
-                                            ).withValues(alpha: 0.45),
-                                          ),
-                                        ),
-                                        alignment: Alignment.center,
-                                        child: CupertinoActivityIndicator(
-                                          radius: 10,
-                                          color: IosColors.resolve(
-                                            IosColors.accent,
-                                            context,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
                                   ),
                                 if (queueMode)
                                   ChatComposerButton(
