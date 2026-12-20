@@ -14755,6 +14755,50 @@ class Bridge:
                         session_pids[proc.pid] = sid
                 except Exception:
                     pass
+        # Also include live rcc-wrapped terminals (e.g. `rcc agy` / `rcc claude`)
+        # whose CLI argv did not contain `--resume <id>`.
+        tq = getattr(self, "terminal_queue", None)
+        if tq is not None:
+            try:
+                terminals = tq.terminals()
+            except Exception:
+                terminals = ()
+            config_to_aid = {}
+            for aid, acct in getattr(self, "accounts", {}).items():
+                cdir = acct.get("configDir")
+                if cdir:
+                    try:
+                        config_to_aid[os.path.realpath(str(cdir))] = aid
+                    except OSError:
+                        pass
+            for terminal in terminals:
+                tpid = terminal.get("pid")
+                if not isinstance(tpid, int) or tpid <= 0 or tpid in session_pids:
+                    continue
+                try:
+                    status = tq.call(terminal["socket"], op="status")
+                except (OSError, ValueError):
+                    continue
+                native = status.get("session") if isinstance(status, dict) else None
+                if not (isinstance(status, dict) and status.get("ok") and isinstance(native, str) and native):
+                    continue
+                tbackend = str(terminal.get("backend") or "")
+                if tbackend in ("agy", "antigravity"):
+                    sid = native if native.startswith("agy:") else f"agy:{native}"
+                elif tbackend == "codex":
+                    sid = native if native.startswith("cdx:") else f"cdx:{native}"
+                elif tbackend == "opencode":
+                    sid = native
+                elif tbackend == "claude":
+                    if ":" in native or getattr(self, "legacy_projects", False):
+                        sid = native
+                    else:
+                        cdir = os.path.realpath(str(terminal.get("configDir") or ""))
+                        aid = config_to_aid.get(cdir, getattr(self, "default_account", ""))
+                        sid = f"{aid}:{native}" if aid else native
+                else:
+                    continue
+                session_pids[tpid] = sid
         # 1) Live shell / background command processes owned by a specific session process.
         #    Count direct non-helper, non-CLI children (covers bash `exec`-optimized commands
         #    like `iloader` or `python`) as well as shell processes under a non-shell wrapper,
