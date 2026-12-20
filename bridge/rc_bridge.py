@@ -5147,12 +5147,20 @@ def _read_process_snapshot():
                 continue
             started = start_second(match[3], local=True)
             if started is not None:
-                first_token = match[4].lstrip().split(None, 1)[0] if match[4].strip() else ""
+                cmdline = match[4]
+                first_token = cmdline.lstrip().split(None, 1)[0] if cmdline.strip() else ""
                 exe = first_token.strip("\"'").rsplit("/", 1)[-1].lstrip("-")
                 is_shell = exe in ("bash", "sh", "zsh", "dash", "fish", "ksh", "ash")
+                is_helper = (
+                    "--mcp-stdio" in cmdline
+                    or "rc_bridge" in cmdline
+                    or "--chrome-native-host" in cmdline
+                    or exe in ("crashpad_handler", "chrome_crashpad_handler", "fusermount", "fusermount3")
+                )
                 rows[int(match[1])] = {"ppid": int(match[2]), "started": started,
                                         **({"shell": True} if is_shell else {}),
-                                        **(process_identity(match[4]) if _cli_command_candidate(match[4]) else {})}
+                                        **({"helper": True} if is_helper else {}),
+                                        **(process_identity(cmdline) if _cli_command_candidate(cmdline) else {})}
                 identity = rows[int(match[1])]
                 if identity.get("backend"):
                     try:
@@ -14747,17 +14755,30 @@ class Bridge:
                         session_pids[proc.pid] = sid
                 except Exception:
                     pass
-        # 1) Live shell processes owned by a specific session process (skip nested subshells).
+        # 1) Live shell / background command processes owned by a specific session process.
+        #    Count direct non-helper, non-CLI children (covers bash `exec`-optimized commands
+        #    like `iloader` or `python`) as well as shell processes under a non-shell wrapper,
+        #    while never double-counting nested subshells.
         for pid, row in processes.items():
+            if row.get("helper") or row.get("backend"):
+                continue
+            parent_pid = row.get("ppid")
+            if parent_pid in session_pids:
+                owner = session_pids[parent_pid]
+                shells[owner] = shells.get(owner, 0) + 1
+                continue
             if not row.get("shell"):
                 continue
-            ancestor, visited = row.get("ppid"), {pid}
+            ancestor, visited = parent_pid, {pid}
             while ancestor and ancestor not in visited:
                 visited.add(ancestor)
                 anc_row = processes.get(ancestor)
                 if anc_row is None:
                     break
-                if anc_row.get("shell"):
+                if anc_row.get("shell") or anc_row.get("helper"):
+                    break
+                if anc_row.get("ppid") in session_pids:
+                    # Parent itself is already counted as a direct child of the session.
                     break
                 owner = session_pids.get(ancestor)
                 if owner:
