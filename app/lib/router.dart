@@ -14,6 +14,7 @@ import 'features/preview/ports_screen.dart';
 import 'features/lanes/global_lanes_screen.dart';
 import 'features/lanes/lanes_screen.dart';
 import 'core/connection/connection_manager.dart';
+import 'features/system/system_screen.dart';
 import 'features/usage/usage_screen.dart';
 import 'ui/shell/app_shell.dart';
 import 'ui/shell/session_selection.dart';
@@ -266,6 +267,16 @@ final routerProvider = Provider<GoRouter>((ref) {
                 path: '/usage',
                 pageBuilder: (context, state) =>
                     _page(state, const UsageScreen()),
+              ),
+            ],
+          ),
+          StatefulShellBranch(
+            observers: [unfocusObserver()],
+            routes: [
+              GoRoute(
+                path: '/system',
+                pageBuilder: (context, state) =>
+                    _page(state, const SystemScreen()),
               ),
             ],
           ),

@@ -103,6 +103,10 @@ class _ShellLayout extends ConsumerWidget {
                                 'Usage',
                                 style: TextStyle(fontSize: 13),
                               ),
+                              3: const Text(
+                                'System',
+                                style: TextStyle(fontSize: 13),
+                              ),
                             },
                             onValueChanged: (index) {
                               if (index != null) switchTab(index);
@@ -186,6 +190,10 @@ class _ShellLayout extends ConsumerWidget {
             const BottomNavigationBarItem(
               icon: Icon(Icons.bar_chart_outlined),
               label: 'Usage',
+            ),
+            const BottomNavigationBarItem(
+              icon: Icon(Icons.monitor_heart_outlined),
+              label: 'System',
             ),
           ],
         ),

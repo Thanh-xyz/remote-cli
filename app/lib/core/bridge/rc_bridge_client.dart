@@ -207,6 +207,11 @@ class RcBridgeClient {
     );
   }
 
+  Future<SystemStats> systemStats() async {
+    final json = bridgeObject(await request('GET', '/system/stats'));
+    return SystemStats.fromJson(json);
+  }
+
   Future<BridgeInfo> info({bool checkAuth = false}) async {
     final json = bridgeObject(
       await measureConnectionStep(
