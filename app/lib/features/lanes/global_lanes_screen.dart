@@ -38,7 +38,7 @@ import 'session_actions.dart';
 import 'session_preferences.dart';
 import 'session_cli_picker.dart';
 import 'stale_lane_monitor.dart';
-import 'claude_accounts.dart';
+import 'bridge_connection_provider.dart';
 import 'claude_account_picker.dart';
 import 'bridge_keychain_warning.dart';
 import 'session_polling.dart';
@@ -107,21 +107,41 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     if (_resyncing) return;
     setState(() => _resyncing = true);
     try {
-      await ref
-          .read(connectionManagerProvider.notifier)
-          .resyncAll(force: true);
-      if (!mounted) return;
+      final manager = ref.read(connectionManagerProvider.notifier);
       final connections = ref.read(connectionManagerProvider);
+      final profiles =
+          ref.read(serverRepositoryProvider).asData?.value ??
+          const <ServerProfile>[];
+      final targets = <String>{
+        if (_filter != null)
+          _filter!
+        else ...[
+          for (final entry in connections.entries)
+            if (entry.value.status != ConnectionStatus.idle) entry.key,
+          if (connections.values.every(
+            (c) => c.status == ConnectionStatus.idle,
+          ))
+            for (final profile in profiles) profile.id,
+        ],
+      };
       await Future.wait([
-        for (final entry in connections.entries)
-          if (entry.value.status == ConnectionStatus.ready)
-            ref.read(lanesControllerProvider(entry.key).notifier).refresh(),
+        for (final id in targets) manager.resync(id, force: true),
+      ]);
+      if (!mounted) return;
+      final updated = ref.read(connectionManagerProvider);
+      for (final id in targets) {
+        ref.invalidate(bridgeTransportProvider(id));
+      }
+      await Future.wait([
+        for (final id in targets)
+          if (updated[id]?.status == ConnectionStatus.ready)
+            ref.read(lanesControllerProvider(id).notifier).refresh(),
       ]);
     } finally {
       if (mounted) setState(() => _resyncing = false);
     }
   }
-  String? _accountFilter;
+
   bool _editing = false;
   bool _showArchived = false;
   bool _showCompleted = false;
@@ -148,7 +168,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.initialServerId != widget.initialServerId) {
       _filter = widget.initialServerId;
-      _accountFilter = null;
     }
   }
 
@@ -196,39 +215,11 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
       (server) => ref.watch(sessionSshConnectedProvider(server.profile.id)),
     );
     final query = _search.text.trim().toLowerCase();
-    final accountsByServer = <String, Map<String, String>>{
-      for (final server in servers)
-        server.profile.id: {
-          for (final account in ref.watch(
-            claudeAccountsProvider(server.profile.id),
-          ))
-            account.id: account.label,
-          for (final lane in server.state.lanes.values)
-            if (lane.accountId != null)
-              lane.accountId!: lane.accountLabel ?? lane.accountId!,
-        },
-    };
-    final accounts = <String, String>{
-      for (final server in servers)
-        if ((selectedFilter == null || selectedFilter == server.profile.id) &&
-            accountsByServer[server.profile.id]!.length > 1)
-          for (final account in accountsByServer[server.profile.id]!.entries)
-            '${server.profile.id}/${account.key}': selectedFilter == null
-                ? '${server.profile.name} · ${account.value}'
-                : account.value,
-    };
-    final accountFilter =
-        (_backendFilter == null || _backendFilter == AgentBackendId.claude) &&
-            accounts.containsKey(_accountFilter)
-        ? _accountFilter
-        : null;
     final allEntries = <_SessionEntry>[
       for (final server in servers)
         if (selectedFilter == null || selectedFilter == server.profile.id)
           for (final lane in server.state.lanes.values)
-            if ((_backendFilter == null || lane.backend == _backendFilter) &&
-                (accountFilter == null ||
-                    '${server.profile.id}/${lane.accountId}' == accountFilter))
+            if (_backendFilter == null || lane.backend == _backendFilter)
               _SessionEntry(
                 server,
                 lane,
@@ -355,7 +346,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
         mainAxisSize: MainAxisSize.min,
         children: [
           Tooltip(
-            message: 'Đồng bộ',
+            message: 'Kết nối lại',
             child: CupertinoButton(
               key: const ValueKey('global-resync'),
               minimumSize: const Size(44, 44),
@@ -366,7 +357,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                   : const Icon(
                       Icons.sync_rounded,
                       size: 22,
-                      semanticLabel: 'Đồng bộ',
+                      semanticLabel: 'Kết nối lại',
                     ),
             ),
           ),
@@ -468,7 +459,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                             ),
                       onPressed: () => setState(() {
                         _backendFilter = id;
-                        _accountFilter = null;
                       }),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -488,27 +478,6 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
                           ),
                         ],
                       ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        if (accounts.length > 1 &&
-            (_backendFilter == null || _backendFilter == AgentBackendId.claude))
-          SizedBox(
-            height: 44,
-            child: ListView(
-              key: const ValueKey('claude-account-filters'),
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              children: [
-                for (final id in [null, ...accounts.keys])
-                  CupertinoButton(
-                    key: ValueKey('account-filter-${id ?? 'all'}'),
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    onPressed: () => setState(() => _accountFilter = id),
-                    child: Text(
-                      '${accountFilter == id ? '✓ ' : ''}${accounts[id] ?? 'Mọi tài khoản'}',
                     ),
                   ),
               ],
