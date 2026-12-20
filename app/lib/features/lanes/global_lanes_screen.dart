@@ -39,6 +39,7 @@ import 'session_preferences.dart';
 import 'session_cli_picker.dart';
 import 'stale_lane_monitor.dart';
 import 'bridge_connection_provider.dart';
+import 'claude_accounts.dart';
 import 'claude_account_picker.dart';
 import 'bridge_keychain_warning.dart';
 import 'session_polling.dart';
