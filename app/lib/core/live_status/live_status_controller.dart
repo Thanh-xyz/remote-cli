@@ -26,9 +26,9 @@ class LiveStatusController {
     this.androidUpdater,
     LiveStatusClock? clock,
     this.minUpdateInterval = const Duration(seconds: 5),
-    this.idleEndDelay = const Duration(minutes: 5),
+    this.idleEndDelay = const Duration(minutes: 2),
     this.staleOffset = const Duration(minutes: 2),
-    this.finishedDismissAfterSeconds = 15 * 60,
+    this.finishedDismissAfterSeconds = 2 * 60,
   }) : _clock = clock ?? DateTime.now;
 
   final LiveActivityChannel channel;
@@ -101,6 +101,13 @@ class LiveStatusController {
     }
     return _enqueue(() async {
       if (_mode == LiveActivityMode.off) return;
+      if (!inBackground &&
+          _mode == LiveActivityMode.auto &&
+          _activeId != null &&
+          !_latest.hasActiveWork) {
+        await _endInternal(headlineOverride: 'Hoàn thành');
+        return;
+      }
       if (_shouldStartNow(_latest)) {
         await _ensureStartedOrUpdated(_latest, urgent: false);
       }
@@ -306,7 +313,7 @@ class LiveStatusController {
           if (_mode == LiveActivityMode.auto &&
               _activeId != null &&
               !_latest.hasActiveWork) {
-            await _endInternal(headlineOverride: 'Đã xong');
+            await _endInternal(headlineOverride: 'Hoàn thành');
           }
         }),
       );

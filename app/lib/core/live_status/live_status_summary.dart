@@ -12,7 +12,10 @@ enum LiveActivityMode { auto, always, off }
 const int maxLiveStatusLanes = 3;
 const int maxLiveTitleLength = 40;
 const int maxLiveDetailLength = 60;
-const Duration recentDoneWindow = Duration(minutes: 10);
+const Duration recentDoneWindow = Duration(minutes: 2);
+
+bool laneCountsAsLiveRunning(Lane lane) =>
+    lane.countsAsRunning || lane.backgroundWork.subagents > 0;
 
 String _truncate(String value, int maxLength) {
   final cleaned = value.trim().replaceAll(RegExp(r'\s+'), ' ');
@@ -128,17 +131,23 @@ class LiveStatusSummary {
       if (running > 0) '⏳ $running đang chạy',
       if (waiting > 0) '⚠️ $waiting chờ duyệt',
       if (errored > 0) '❌ $errored lỗi',
-      if (doneRecently > 0) '✅ $doneRecently xong',
+      if (doneRecently > 0) '✅ $doneRecently hoàn thành',
     ];
-    if (parts.isEmpty) return 'Đã xong';
+    if (parts.isEmpty) return 'Hoàn thành';
     return parts.join(' · ');
   }
 
   /// Summarizes all non-archived lanes across every connected server.
   /// Never includes prompt text or assistant reply content.
+  ///
+  /// [completedRecently] maps `'$serverId:${lane.id}'` to the timestamp when
+  /// that lane transitioned from active (running/waiting) to idle. Only lanes
+  /// present in [completedRecently] within [recentDoneWindow] are marked as
+  /// [LiveLanePhase.doneRecently].
   factory LiveStatusSummary.from({
     required Map<String, ConnectionStatus> connections,
     required Map<String, Iterable<Lane>> serverLanes,
+    Map<String, DateTime> completedRecently = const {},
     DateTime? now,
     bool hideTitlesOnLockScreen = false,
   }) {
@@ -177,6 +186,8 @@ class LiveStatusSummary {
 
         final LiveLanePhase? phase;
         final int priority;
+        final laneKey = '$serverId:${lane.id}';
+        final completedAt = completedRecently[laneKey];
         if (lane.isWaiting) {
           phase = LiveLanePhase.waiting;
           priority = 0;
@@ -186,19 +197,13 @@ class LiveStatusSummary {
           phase = LiveLanePhase.errored;
           priority = 1;
           errored++;
-        } else if (lane.countsAsRunning) {
+        } else if (laneCountsAsLiveRunning(lane)) {
           phase = LiveLanePhase.running;
           priority = 2;
           running++;
-        } else if (lane.lastAssistantResponseAt != null &&
-            clock.difference(lane.lastAssistantResponseAt!) <=
-                recentDoneWindow &&
-            !lane.lastAssistantResponseAt!.isAfter(clock.add(const Duration(minutes: 1)))) {
-          phase = LiveLanePhase.doneRecently;
-          priority = 3;
-          doneRecently++;
-        } else if (clock.difference(lane.updatedAt) <= recentDoneWindow &&
-            lane.lastAssistantResponse != null) {
+        } else if (completedAt != null &&
+            clock.difference(completedAt) <= recentDoneWindow &&
+            !completedAt.isAfter(clock.add(const Duration(minutes: 1)))) {
           phase = LiveLanePhase.doneRecently;
           priority = 3;
           doneRecently++;
@@ -222,21 +227,28 @@ class LiveStatusSummary {
             ? project
             : _truncate(rawTitle, maxLiveTitleLength);
 
-        // Only safe status metadata (phase activity or active todo), never message content.
-        String? rawDetail;
+        // Only safe status metadata (phase activity, active todo, or background
+        // work counts), never message content.
+        final detailParts = <String>[];
         if (lane.activity != null && lane.activity!.trim().isNotEmpty) {
-          rawDetail = lane.activity;
+          detailParts.add(lane.activity!.trim());
         } else {
           final activeTodo = lane.todos
               .where((t) => t.status == TodoStatus.inProgress)
               .firstOrNull;
           if (activeTodo != null && activeTodo.content.trim().isNotEmpty) {
-            rawDetail = activeTodo.content;
+            detailParts.add(activeTodo.content.trim());
           }
         }
-        final detail = rawDetail == null
+        if (lane.backgroundWork.hasWork) {
+          final bgLabel = lane.backgroundWork.summaryLabel;
+          if (bgLabel.isNotEmpty) {
+            detailParts.add(bgLabel);
+          }
+        }
+        final detail = detailParts.isEmpty
             ? null
-            : _truncate(rawDetail, maxLiveDetailLength);
+            : _truncate(detailParts.join(' · '), maxLiveDetailLength);
 
         final item = LiveLaneItem(
           serverId: serverId,
@@ -245,9 +257,6 @@ class LiveStatusSummary {
           project: project,
           cli: lane.backend.label,
           phase: phase,
-          startedAt: phase == LiveLanePhase.running
-              ? (lane.busySince ?? lane.updatedAt)
-              : null,
           detail: detail,
           deepLink: buildLaneDeepLink(serverId, lane.id),
         );
