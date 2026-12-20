@@ -240,7 +240,7 @@ class LiveStatusSummary {
             detailParts.add(activeTodo.content.trim());
           }
         }
-        if (lane.backgroundWork.hasWork) {
+        if (lane.backgroundWork.count > 0) {
           final bgLabel = lane.backgroundWork.summaryLabel;
           if (bgLabel.isNotEmpty) {
             detailParts.add(bgLabel);
