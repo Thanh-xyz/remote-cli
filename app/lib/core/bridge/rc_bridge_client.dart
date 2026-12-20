@@ -359,6 +359,11 @@ class RcBridgeClient {
     await request('POST', '${_accountPath(id)}/logout');
   }
 
+  Future<ClaudeAccountQuota> claudeAccountUsage(String id) async {
+    final decoded = await request('GET', '${_accountPath(id)}/usage');
+    return ClaudeAccountQuota.fromJson(bridgeObject(decoded));
+  }
+
   Future<List<AntigravityAccount>> antigravityAccounts({
     bool refresh = false,
   }) async {
@@ -368,6 +373,14 @@ class RcBridgeClient {
       query: {if (refresh) 'refresh': '1'},
     );
     return bridgeList(decoded, AntigravityAccount.fromJson);
+  }
+
+  Future<AntigravityAccountQuota> antigravityAccountUsage(String id) async {
+    final decoded = await request(
+      'GET',
+      '/antigravity/accounts/${Uri.encodeComponent(id)}/usage',
+    );
+    return AntigravityAccountQuota.fromJson(bridgeObject(decoded));
   }
 
   Future<AntigravityAccount> addAntigravityAccount(String label) async =>

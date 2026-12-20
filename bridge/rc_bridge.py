@@ -11952,6 +11952,203 @@ class Bridge:
         with ThreadPoolExecutor(max_workers=min(4, max(1, len(entries)))) as pool:
             return list(pool.map(probe, entries))
 
+    def claude_account_usage(self, aid):
+        account = self.require_account(aid)
+        local_limit = self.account_limit(aid)
+        config_dir = Path(account["configDir"])
+        oauth = None
+        cred_path = config_dir / ".credentials.json"
+        try:
+            raw_cred = json.loads(cred_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cred, dict) and isinstance(raw_cred.get("claudeAiOauth"), dict):
+                oauth = raw_cred["claudeAiOauth"]
+        except (OSError, ValueError):
+            oauth = None
+        token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+        if not token:
+            env_token = self.account_environment(aid).get("CLAUDE_CODE_OAUTH_TOKEN")
+            if isinstance(env_token, str) and env_token.strip():
+                token = env_token.strip()
+        plan = (oauth.get("subscriptionType") if isinstance(oauth, dict) else None) or account.get("plan")
+        tier = oauth.get("rateLimitTier") if isinstance(oauth, dict) else None
+        if not token:
+            return {
+                "accountId": aid,
+                "source": "local",
+                "plan": plan,
+                "rateLimitTier": tier,
+                "windows": [],
+                "breakdown": [],
+                "extraUsage": None,
+                "localLimit": local_limit,
+                "note": "Tài khoản chưa có OAuth token (có thể đang dùng API key hoặc chưa đăng nhập).",
+            }
+        req = Request(
+            "https://api.anthropic.com/api/oauth/usage",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "anthropic-beta": "oauth-2025-04-20",
+                "Accept": "application/json",
+                "User-Agent": "claude-code/2.0",
+            },
+        )
+        try:
+            with urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except HTTPError as err:
+            if err.code in (401, 403):
+                raise ApiError(401, "auth_required", "Token OAuth của Claude đã hết hạn hoặc không hợp lệ; hãy đăng nhập lại.") from None
+            raise ApiError(503, "usage_failed", f"Không tải được giới hạn Claude (HTTP {err.code}).") from None
+        except (URLError, OSError, TimeoutError, ValueError):
+            raise ApiError(503, "usage_failed", "Không kết nối được tới máy chủ giới hạn Claude.") from None
+        if not isinstance(data, dict):
+            raise ApiError(503, "usage_failed", "Dữ liệu giới hạn Claude không hợp lệ.")
+        windows = []
+        window_defs = (
+            ("five_hour", "Giới hạn 5 giờ"),
+            ("seven_day", "Giới hạn 7 ngày (tất cả)"),
+            ("seven_day_sonnet", "Giới hạn 7 ngày (Sonnet)"),
+            ("seven_day_opus", "Giới hạn 7 ngày (Opus)"),
+            ("seven_day_oauth_apps", "Giới hạn 7 ngày (OAuth apps)"),
+        )
+        for key, label in window_defs:
+            entry = data.get(key)
+            if not isinstance(entry, dict):
+                continue
+            util = entry.get("utilization_precise")
+            if not isinstance(util, (int, float)):
+                util = entry.get("utilization")
+            if not isinstance(util, (int, float)):
+                continue
+            windows.append({
+                "id": key,
+                "name": label,
+                "utilization": float(util),
+                "resetsAt": entry.get("resets_at") if isinstance(entry.get("resets_at"), str) else None,
+                "lockedReason": entry.get("locked_reason") if isinstance(entry.get("locked_reason"), str) else None,
+            })
+        if not windows and isinstance(data.get("limits"), list):
+            for idx, entry in enumerate(data["limits"]):
+                if not isinstance(entry, dict):
+                    continue
+                pct = entry.get("percent_precise")
+                if not isinstance(pct, (int, float)):
+                    pct = entry.get("percent")
+                if not isinstance(pct, (int, float)):
+                    continue
+                if not entry.get("is_active") and pct <= 0:
+                    continue
+                kind = str(entry.get("kind") or f"limit_{idx}")
+                scope = entry.get("scope") if isinstance(entry.get("scope"), dict) else {}
+                model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+                display = model.get("display_name") or kind
+                windows.append({
+                    "id": kind,
+                    "name": str(display),
+                    "utilization": float(pct),
+                    "resetsAt": entry.get("resets_at") if isinstance(entry.get("resets_at"), str) else None,
+                    "lockedReason": None,
+                })
+        breakdown = []
+        bd = data.get("seven_day_breakdown")
+        if isinstance(bd, dict) and isinstance(bd.get("rows"), list):
+            for row in bd["rows"]:
+                if not isinstance(row, dict):
+                    continue
+                pct_of_limit = row.get("percent_of_limit")
+                pct = row.get("percent")
+                if isinstance(pct_of_limit, (int, float)) and pct_of_limit > 0:
+                    breakdown.append({
+                        "key": str(row.get("key") or ""),
+                        "name": str(row.get("display_name") or row.get("key") or ""),
+                        "percent": float(pct) if isinstance(pct, (int, float)) else 0.0,
+                        "percentOfLimit": float(pct_of_limit),
+                    })
+        extra = None
+        raw_extra = data.get("extra_usage")
+        if isinstance(raw_extra, dict):
+            extra = {
+                "enabled": bool(raw_extra.get("is_enabled")),
+                "utilization": float(raw_extra["utilization"]) if isinstance(raw_extra.get("utilization"), (int, float)) else None,
+                "usedCredits": float(raw_extra["used_credits"]) if isinstance(raw_extra.get("used_credits"), (int, float)) else None,
+                "monthlyLimit": float(raw_extra["monthly_limit"]) if isinstance(raw_extra.get("monthly_limit"), (int, float)) else None,
+                "currency": raw_extra.get("currency") if isinstance(raw_extra.get("currency"), str) else None,
+            }
+        return {
+            "accountId": aid,
+            "source": "oauth",
+            "plan": plan,
+            "rateLimitTier": tier,
+            "windows": windows,
+            "breakdown": breakdown,
+            "extraUsage": extra,
+            "localLimit": local_limit,
+            "note": None,
+        }
+
+    def antigravity_account_usage(self, aid):
+        entries = {row["id"]: row for row in self.agy_accounts.entries()}
+        if aid not in entries:
+            raise ApiError(404, "account_not_found", "Không tìm thấy tài khoản Antigravity.")
+        binary = self.agy.binary
+        if not binary:
+            raise ApiError(503, "agy_missing", "Không tìm thấy Antigravity; hãy cài agy.")
+        env = self.agy_accounts.env_for(aid, self.agy.base_env)
+        probe_env = {**env, "BROWSER": "false", "NO_COLOR": "1"}
+        try:
+            proc = subprocess.run(
+                [binary, "usage", "--json"],
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise ApiError(503, "usage_failed", "Không tải được giới hạn của tài khoản Antigravity.") from None
+        raw_out = (proc.stdout or "").strip()
+        raw_err = (proc.stderr or "").strip()
+        if auth_required(raw_out + "\n" + raw_err, "antigravity"):
+            raise ApiError(401, "auth_required", "Tài khoản Antigravity này chưa đăng nhập.")
+        data = None
+        if raw_out:
+            try:
+                data = json.loads(raw_out)
+            except ValueError:
+                data = None
+        if not isinstance(data, dict):
+            if proc.returncode != 0:
+                raise ApiError(503, "usage_failed", "Không đọc được giới hạn của tài khoản Antigravity.")
+            return {"accountId": aid, "groups": [], "summary": raw_out}
+        cmd = data.get("command") if isinstance(data.get("command"), dict) else {}
+        cmd_data = cmd.get("data") if isinstance(cmd.get("data"), dict) else {}
+        groups = []
+        for group in cmd_data.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            buckets = []
+            for bucket in group.get("buckets") or []:
+                if not isinstance(bucket, dict):
+                    continue
+                frac = bucket.get("remaining_fraction")
+                buckets.append({
+                    "id": str(bucket.get("id") or ""),
+                    "name": str(bucket.get("name") or ""),
+                    "window": str(bucket.get("window") or ""),
+                    "remainingFraction": float(frac) if isinstance(frac, (int, float)) else None,
+                    "resetTime": bucket.get("reset_time") if isinstance(bucket.get("reset_time"), str) else None,
+                    "description": bucket.get("description") if isinstance(bucket.get("description"), str) else None,
+                })
+            groups.append({
+                "name": str(group.get("name") or ""),
+                "description": group.get("description") if isinstance(group.get("description"), str) else None,
+                "buckets": buckets,
+            })
+        return {
+            "accountId": aid,
+            "groups": groups,
+            "summary": data.get("response") if isinstance(data.get("response"), str) else "",
+        }
+
     def add_antigravity_account(self, body):
         if not isinstance(body, dict):
             raise ApiError(400, "invalid_request", "Dữ liệu tài khoản không hợp lệ.")
@@ -21452,7 +21649,8 @@ class Handler(BaseHTTPRequestHandler):
         routes = ("/events", "/info", "/codex/recovery", "/upgrade/prepare", "/accounts", "/permissions", "/models", "/commands", "/sessions",
                   "/session-links", "/session-links/check", "/session-links/protect", "/session-links/tree", "/projects/resolve",
                   "/sessions/disk", "/sessions/disk/delete", "/sessions/:id", "/accounts/:id",
-                  "/accounts/:id/restore", "/accounts/:id/logout", "/permissions/:id/reply",
+                  "/accounts/:id/usage", "/accounts/:id/restore", "/accounts/:id/logout",
+                  "/antigravity/accounts/:id/usage", "/permissions/:id/reply",
                   "/sessions/:id/messages", "/sessions/:id/resume-at", "/sessions/:id/queue",
                   "/sessions/:id/automation",
                   "/sessions/:id/queue/:id", "/sessions/:id/prompt", "/sessions/:id/compact",
@@ -21639,9 +21837,13 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == ["accounts"]:
                     result = bridge.list_accounts(include_hidden=query.get("includeHidden") == ["1"],
                         refresh=query.get("refresh") == ["1"], check_auth=query.get("auth") != ["false"])
+                elif len(path) == 3 and path[0] == "accounts" and path[2] == "usage":
+                    result = bridge.claude_account_usage(path[1])
                 elif path == ["antigravity", "accounts"]:
                     result = bridge.list_antigravity_accounts(
                         refresh=query.get("refresh") == ["1"], check_auth=query.get("auth") != ["false"])
+                elif len(path) == 4 and path[0] == "antigravity" and path[1] == "accounts" and path[3] == "usage":
+                    result = bridge.antigravity_account_usage(path[2])
                 elif path == ["sessions"]:
                     try:
                         limit = int(query.get("limit", ["200"])[0])

@@ -199,6 +199,199 @@ class BridgeAccountLimit {
   final DateTime? resetsAt;
 }
 
+class AntigravityQuotaBucket {
+  const AntigravityQuotaBucket({
+    required this.id,
+    required this.name,
+    required this.window,
+    this.remainingFraction,
+    this.resetTime,
+    this.description,
+  });
+
+  AntigravityQuotaBucket.fromJson(Map<String, dynamic> json)
+    : id = (json['id'] as String?) ?? '',
+      name = (json['name'] as String?) ?? '',
+      window = (json['window'] as String?) ?? '',
+      remainingFraction = (json['remainingFraction'] as num?)?.toDouble(),
+      resetTime = json['resetTime'] is String
+          ? DateTime.tryParse(json['resetTime'] as String)
+          : null,
+      description = json['description'] as String?;
+
+  final String id;
+  final String name;
+  final String window;
+  final double? remainingFraction;
+  final DateTime? resetTime;
+  final String? description;
+}
+
+class AntigravityQuotaGroup {
+  const AntigravityQuotaGroup({
+    required this.name,
+    this.description,
+    this.buckets = const [],
+  });
+
+  AntigravityQuotaGroup.fromJson(Map<String, dynamic> json)
+    : name = (json['name'] as String?) ?? '',
+      description = json['description'] as String?,
+      buckets = [
+        if (json['buckets'] is List)
+          for (final item in json['buckets'] as List)
+            if (item is Map)
+              AntigravityQuotaBucket.fromJson(Map<String, dynamic>.from(item)),
+      ];
+
+  final String name;
+  final String? description;
+  final List<AntigravityQuotaBucket> buckets;
+}
+
+class AntigravityAccountQuota {
+  const AntigravityAccountQuota({
+    required this.accountId,
+    this.groups = const [],
+    this.summary = '',
+  });
+
+  AntigravityAccountQuota.fromJson(Map<String, dynamic> json)
+    : accountId = (json['accountId'] as String?) ?? '',
+      groups = [
+        if (json['groups'] is List)
+          for (final item in json['groups'] as List)
+            if (item is Map)
+              AntigravityQuotaGroup.fromJson(Map<String, dynamic>.from(item)),
+      ],
+      summary = (json['summary'] as String?) ?? '';
+
+  final String accountId;
+  final List<AntigravityQuotaGroup> groups;
+  final String summary;
+}
+
+class ClaudeQuotaWindow {
+  const ClaudeQuotaWindow({
+    required this.id,
+    required this.name,
+    required this.utilization,
+    this.resetsAt,
+    this.lockedReason,
+  });
+
+  ClaudeQuotaWindow.fromJson(Map<String, dynamic> json)
+    : id = (json['id'] as String?) ?? '',
+      name = (json['name'] as String?) ?? '',
+      utilization = (json['utilization'] as num?)?.toDouble() ?? 0.0,
+      resetsAt = json['resetsAt'] is String
+          ? DateTime.tryParse(json['resetsAt'] as String)
+          : null,
+      lockedReason = json['lockedReason'] as String?;
+
+  final String id;
+  final String name;
+  final double utilization;
+  final DateTime? resetsAt;
+  final String? lockedReason;
+}
+
+class ClaudeUsageBreakdownRow {
+  const ClaudeUsageBreakdownRow({
+    required this.key,
+    required this.name,
+    required this.percent,
+    required this.percentOfLimit,
+  });
+
+  ClaudeUsageBreakdownRow.fromJson(Map<String, dynamic> json)
+    : key = (json['key'] as String?) ?? '',
+      name = (json['name'] as String?) ?? '',
+      percent = (json['percent'] as num?)?.toDouble() ?? 0.0,
+      percentOfLimit = (json['percentOfLimit'] as num?)?.toDouble() ?? 0.0;
+
+  final String key;
+  final String name;
+  final double percent;
+  final double percentOfLimit;
+}
+
+class ClaudeExtraUsage {
+  const ClaudeExtraUsage({
+    required this.enabled,
+    this.utilization,
+    this.usedCredits,
+    this.monthlyLimit,
+    this.currency,
+  });
+
+  ClaudeExtraUsage.fromJson(Map<String, dynamic> json)
+    : enabled = json['enabled'] == true,
+      utilization = (json['utilization'] as num?)?.toDouble(),
+      usedCredits = (json['usedCredits'] as num?)?.toDouble(),
+      monthlyLimit = (json['monthlyLimit'] as num?)?.toDouble(),
+      currency = json['currency'] as String?;
+
+  final bool enabled;
+  final double? utilization;
+  final double? usedCredits;
+  final double? monthlyLimit;
+  final String? currency;
+}
+
+class ClaudeAccountQuota {
+  const ClaudeAccountQuota({
+    required this.accountId,
+    required this.source,
+    this.plan,
+    this.rateLimitTier,
+    this.windows = const [],
+    this.breakdown = const [],
+    this.extraUsage,
+    this.localLimit,
+    this.note,
+  });
+
+  ClaudeAccountQuota.fromJson(Map<String, dynamic> json)
+    : accountId = (json['accountId'] as String?) ?? '',
+      source = (json['source'] as String?) ?? 'local',
+      plan = json['plan'] as String?,
+      rateLimitTier = json['rateLimitTier'] as String?,
+      windows = [
+        if (json['windows'] is List)
+          for (final item in json['windows'] as List)
+            if (item is Map)
+              ClaudeQuotaWindow.fromJson(Map<String, dynamic>.from(item)),
+      ],
+      breakdown = [
+        if (json['breakdown'] is List)
+          for (final item in json['breakdown'] as List)
+            if (item is Map)
+              ClaudeUsageBreakdownRow.fromJson(Map<String, dynamic>.from(item)),
+      ],
+      extraUsage = json['extraUsage'] is Map
+          ? ClaudeExtraUsage.fromJson(
+              Map<String, dynamic>.from(json['extraUsage'] as Map),
+            )
+          : null,
+      localLimit = json['localLimit'] is Map
+          ? BridgeAccountLimit.fromJson(
+              Map<String, dynamic>.from(json['localLimit'] as Map),
+            )
+          : null,
+      note = json['note'] as String?;
+
+  final String accountId;
+  final String source;
+  final String? plan;
+  final String? rateLimitTier;
+  final List<ClaudeQuotaWindow> windows;
+  final List<ClaudeUsageBreakdownRow> breakdown;
+  final ClaudeExtraUsage? extraUsage;
+  final BridgeAccountLimit? localLimit;
+  final String? note;
+}
+
 /// Which part of opening the bridge failed; shown without paths or secrets.
 enum BridgeOpenStage { ssh, bootstrap, register, tunnel, info }
 
