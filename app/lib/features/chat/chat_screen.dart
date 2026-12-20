@@ -1263,7 +1263,37 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       (ref.read(laneClientProvider(widget.serverId))?.supportsProviderLogin ??
           false);
 
-  Widget _backgroundWorkRow(int count) => Padding(
+  Widget _backgroundWorkBanner(BackgroundWork work) => Container(
+    key: const ValueKey('background-work-banner'),
+    width: double.infinity,
+    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+    color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(
+      alpha: 0.55,
+    ),
+    child: Row(
+      children: [
+        const SizedBox(
+          width: 12,
+          height: 12,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            'Chạy nền: ${work.summaryLabel}',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _backgroundWorkRow(BackgroundWork work) => Padding(
     key: const ValueKey('background-work'),
     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
     child: Row(
@@ -1276,7 +1306,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ),
         const SizedBox(width: 8),
         Text(
-          count > 1 ? 'Đang xử lý nền… ($count)' : 'Đang xử lý nền…',
+          'Đang chạy nền: ${work.summaryLabel}',
           style: TextStyle(
             fontSize: 12,
             fontStyle: FontStyle.italic,
@@ -2055,6 +2085,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   ],
                 ),
               ),
+              if (widget.lane.backgroundWork.active)
+                _backgroundWorkBanner(widget.lane.backgroundWork),
               if (state.todos.isNotEmpty)
                 ProgressCard(progress: state.progress, busy: state.active),
               Expanded(
@@ -2261,7 +2293,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                         if (backgroundIndicator == 1 &&
                                             index == 0) {
                                           return _backgroundWorkRow(
-                                            widget.lane.backgroundWork.count,
+                                            widget.lane.backgroundWork,
                                           );
                                         }
                                         if (pendingIndicator == 1 &&
