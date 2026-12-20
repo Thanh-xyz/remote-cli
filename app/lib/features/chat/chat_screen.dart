@@ -1082,11 +1082,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             child: const Text('Chuyển tài khoản/CLI…'),
           ),
           for (final entry in const [
+            ('preview', 'Mở Preview / Danh sách cổng'),
             ('reload', 'Tải lại chat'),
             ('install', 'Cài provider…'),
             ('remove', 'Gỡ provider…'),
             ('profiles', 'Hồ sơ provider'),
-          ].where((entry) => entry.$1 == 'reload' || _supportsProviderLogin))
+          ].where(
+            (entry) =>
+                entry.$1 == 'preview' ||
+                entry.$1 == 'reload' ||
+                _supportsProviderLogin,
+          ))
             CupertinoActionSheetAction(
               onPressed: () => Navigator.pop(context, entry.$1),
               child: Text(entry.$2),
@@ -1099,7 +1105,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ),
     );
     if (!mounted || action == null) return;
-    if (action == 'reload') {
+    if (action == 'preview') {
+      final sid = Uri.encodeQueryComponent(widget.lane.id);
+      final srv = Uri.encodeQueryComponent(widget.serverId);
+      context.push('/servers/$srv/ports?sessionId=$sid');
+    } else if (action == 'reload') {
       await _controller.reload();
     } else if (action == 'open-terminal') {
       await _openInTerminal(lane);
@@ -1751,8 +1761,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final previewPorts = ref.watch(
       portPreviewProvider(widget.serverId).select((s) => s.ports),
     );
+    final recentMessages = state.messages.length > 15
+        ? state.messages.sublist(state.messages.length - 15)
+        : state.messages;
+    final sessionMentionedPorts = <int>{};
+    for (final msg in recentMessages) {
+      for (final part in msg.parts) {
+        if (part.text.isNotEmpty) {
+          sessionMentionedPorts.addAll(
+            extractLocalhostPortsFromText(part.text),
+          );
+        }
+        final output = part.toolState['output'];
+        if (output is String && output.isNotEmpty) {
+          sessionMentionedPorts.addAll(extractLocalhostPortsFromText(output));
+        }
+      }
+    }
     final lanePorts = previewPorts
-        .where((p) => portMatchesProject(p, widget.lane.directory))
+        .where(
+          (p) =>
+              portMatchesProject(p, widget.lane.directory) ||
+              portMatchesProject(p, widget.lane.projectRoot) ||
+              sessionMentionedPorts.contains(p.port),
+        )
         .toList();
     if (state.messages.isNotEmpty) {
       final latest = state.messages.last;

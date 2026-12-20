@@ -334,19 +334,27 @@ class PortPreviewManager extends Notifier<PortPreviewState>
     try {
       final result = await ssh.exec(
         'if command -v ss >/dev/null 2>&1; then echo "__SS__"; ss -ltnpH 2>/dev/null; '
-        'elif command -v lsof >/dev/null 2>&1; then echo "__LSOF__"; lsof -nP -iTCP -sTCP:LISTEN -F pcn 2>/dev/null; fi',
+        'elif command -v lsof >/dev/null 2>&1; then echo "__LSOF__"; lsof -nP -iTCP -sTCP:LISTEN -F pcn 2>/dev/null; fi; '
+        'if command -v docker >/dev/null 2>&1; then echo "__DOCKER__"; '
+        'docker ps --format \'{{.Names}}\\t{{.Ports}}\\t{{.Label "com.docker.compose.project.working_dir"}}\' 2>/dev/null; fi',
         timeout: const Duration(seconds: 6),
       );
       if (_disposed) return state.ports;
       final out = result.stdout;
+      final dockerSplit = out.split('__DOCKER__');
+      final hostSection = dockerSplit.first;
+      final dockerSection = dockerSplit.length > 1 ? dockerSplit[1] : '';
       List<ListeningPort> parsed;
-      final isSs = out.contains('__SS__');
+      final isSs = hostSection.contains('__SS__');
       if (isSs) {
-        parsed = parseSsOutput(out.replaceFirst('__SS__', ''));
-      } else if (out.contains('__LSOF__')) {
-        parsed = parseLsofOutput(out.replaceFirst('__LSOF__', ''));
+        parsed = parseSsOutput(hostSection.replaceFirst('__SS__', ''));
+      } else if (hostSection.contains('__LSOF__')) {
+        parsed = parseLsofOutput(hostSection.replaceFirst('__LSOF__', ''));
       } else {
         parsed = const [];
+      }
+      if (dockerSection.isNotEmpty) {
+        parsed = [...parsed, ...parseDockerPsOutput(dockerSection)];
       }
       var filtered = filterListeningPorts(
         parsed,
