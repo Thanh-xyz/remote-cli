@@ -22,6 +22,7 @@ import '../../core/bridge/bridge_session_client.dart'
     show BridgeSessionClient, maxClaudeImageBytes, terminalBusyMessage;
 import '../../core/bridge/models.dart'
     show
+        BackgroundWork,
         RcBridgeException,
         TerminalQueueItem,
         TerminalQueueItemState,
