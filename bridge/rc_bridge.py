@@ -5147,8 +5147,20 @@ def _read_process_snapshot():
                 continue
             started = start_second(match[3], local=True)
             if started is not None:
+                cmdline = match[4]
+                first_token = cmdline.lstrip().split(None, 1)[0] if cmdline.strip() else ""
+                exe = first_token.strip("\"'").rsplit("/", 1)[-1].lstrip("-")
+                is_shell = exe in ("bash", "sh", "zsh", "dash", "fish", "ksh", "ash")
+                is_helper = (
+                    "--mcp-stdio" in cmdline
+                    or "rc_bridge" in cmdline
+                    or "--chrome-native-host" in cmdline
+                    or exe in ("crashpad_handler", "chrome_crashpad_handler", "fusermount", "fusermount3")
+                )
                 rows[int(match[1])] = {"ppid": int(match[2]), "started": started,
-                                        **(process_identity(match[4]) if _cli_command_candidate(match[4]) else {})}
+                                        **({"shell": True} if is_shell else {}),
+                                        **({"helper": True} if is_helper else {}),
+                                        **(process_identity(cmdline) if _cli_command_candidate(cmdline) else {})}
                 identity = rows[int(match[1])]
                 if identity.get("backend"):
                     try:
@@ -14592,15 +14604,31 @@ class Bridge:
         """Replace the background snapshot; keep `since` stable while count stays up."""
         previous = self.background_work
         updated = {}
-        for sid, count in work.items():
+        for sid, raw in work.items():
+            if isinstance(raw, dict):
+                subagents = max(0, int(raw.get("subagents") or 0))
+                shells = max(0, int(raw.get("shells") or 0))
+                count = max(int(raw.get("count") or 0), subagents + shells)
+            else:
+                count = max(0, int(raw or 0))
+                subagents = count
+                shells = 0
             if count <= 0:
                 continue
             old = previous.get(sid)
             since = old.get("since") if old and old.get("count") else time.time()
-            updated[sid] = {"count": count, "since": since}
-        previous_counts = {sid: (row.get("count") or 0) for sid, row in previous.items()}
-        changed = [sid for sid in set(previous_counts) | set(updated)
-                   if previous_counts.get(sid, 0) != (updated.get(sid) or {}).get("count", 0)]
+            updated[sid] = {
+                "count": count,
+                "subagents": subagents,
+                "shells": shells,
+                "since": since,
+            }
+        def _sig(row):
+            if not row:
+                return (0, 0, 0)
+            return (row.get("count") or 0, row.get("subagents") or 0, row.get("shells") or 0)
+        changed = [sid for sid in set(previous) | set(updated)
+                   if _sig(previous.get(sid)) != _sig(updated.get(sid))]
         self.background_work = updated
         previous_suppressed = getattr(self, "background_suppressed", frozenset())
         self.background_suppressed = set(suppressed)
@@ -14674,7 +14702,225 @@ class Bridge:
     def background_work_value(self, sid):
         row = self.background_work.get(sid) or {}
         count = row.get("count") or 0
-        return {"count": count, "since": row.get("since") if count else None}
+        subagents = row.get("subagents") or 0
+        shells = row.get("shells") or 0
+        return {
+            "count": count,
+            "subagents": subagents if count else 0,
+            "shells": shells if count else 0,
+            "since": row.get("since") if count else None,
+        }
+
+    def _antigravity_brain_roots(self):
+        roots = []
+        seen = set()
+        candidates = [self.home / ".gemini" / "antigravity-cli" / "brain"]
+        for overlay_root in (
+            self.home / ".config" / "remote-cli" / "antigravity-accounts",
+            self.home / ".local" / "share" / "remote-cli" / "antigravity-accounts",
+        ):
+            if overlay_root.is_dir():
+                try:
+                    for child in overlay_root.iterdir():
+                        candidates.append(child / ".gemini" / "antigravity-cli" / "brain")
+                except OSError:
+                    pass
+        for cand in candidates:
+            if not cand.is_dir():
+                continue
+            try:
+                key = str(cand.resolve())
+            except OSError:
+                key = str(cand)
+            if key in seen:
+                continue
+            seen.add(key)
+            roots.append(cand)
+        return roots
+
+    def _collect_background_breakdown(self, processes, pids, records, headless_work):
+        """Per-session counts of running subagents and background shells."""
+        subagents = {sid: int(cnt) for sid, cnt in headless_work.items() if cnt > 0}
+        shells = {}
+        session_pids = {}
+        for pid, sid in pids.items():
+            session_pids[pid] = sid
+        with self.lock:
+            runtimes_snapshot = list(self.runtimes.items())
+        for sid, runtime in runtimes_snapshot:
+            proc = getattr(runtime, "process", None)
+            if proc is not None:
+                try:
+                    if proc.poll() is None and proc.pid:
+                        session_pids[proc.pid] = sid
+                except Exception:
+                    pass
+        # Also include live rcc-wrapped terminals (e.g. `rcc agy` / `rcc claude`)
+        # whose CLI argv did not contain `--resume <id>`.
+        tq = getattr(self, "terminal_queue", None)
+        if tq is not None:
+            try:
+                terminals = tq.terminals()
+            except Exception:
+                terminals = ()
+            config_to_aid = {}
+            for aid, acct in getattr(self, "accounts", {}).items():
+                cdir = acct.get("configDir")
+                if cdir:
+                    try:
+                        config_to_aid[os.path.realpath(str(cdir))] = aid
+                    except OSError:
+                        pass
+            for terminal in terminals:
+                tpid = terminal.get("pid")
+                if not isinstance(tpid, int) or tpid <= 0 or tpid in session_pids:
+                    continue
+                try:
+                    status = tq.call(terminal["socket"], op="status")
+                except (OSError, ValueError):
+                    continue
+                native = status.get("session") if isinstance(status, dict) else None
+                if not (isinstance(status, dict) and status.get("ok") and isinstance(native, str) and native):
+                    continue
+                tbackend = str(terminal.get("backend") or "")
+                if tbackend in ("agy", "antigravity"):
+                    sid = native if native.startswith("agy:") else f"agy:{native}"
+                elif tbackend == "codex":
+                    sid = native if native.startswith("cdx:") else f"cdx:{native}"
+                elif tbackend == "opencode":
+                    sid = native
+                elif tbackend == "claude":
+                    if ":" in native or getattr(self, "legacy_projects", False):
+                        sid = native
+                    else:
+                        cdir = os.path.realpath(str(terminal.get("configDir") or ""))
+                        aid = config_to_aid.get(cdir, getattr(self, "default_account", ""))
+                        sid = f"{aid}:{native}" if aid else native
+                else:
+                    continue
+                session_pids[tpid] = sid
+        # 1) Live shell / background command processes owned by a specific session process.
+        #    Count direct non-helper, non-CLI children (covers bash `exec`-optimized commands
+        #    like `iloader` or `python`) as well as shell processes under a non-shell wrapper,
+        #    while never double-counting nested subshells.
+        for pid, row in processes.items():
+            if row.get("helper") or row.get("backend"):
+                continue
+            parent_pid = row.get("ppid")
+            if parent_pid in session_pids:
+                owner = session_pids[parent_pid]
+                shells[owner] = shells.get(owner, 0) + 1
+                continue
+            if not row.get("shell"):
+                continue
+            ancestor, visited = parent_pid, {pid}
+            while ancestor and ancestor not in visited:
+                visited.add(ancestor)
+                anc_row = processes.get(ancestor)
+                if anc_row is None:
+                    break
+                if anc_row.get("shell") or anc_row.get("helper"):
+                    break
+                if anc_row.get("ppid") in session_pids:
+                    # Parent itself is already counted as a direct child of the session.
+                    break
+                owner = session_pids.get(ancestor)
+                if owner:
+                    shells[owner] = shells.get(owner, 0) + 1
+                    break
+                if ancestor in records and records[ancestor].get("backend"):
+                    break
+                ancestor = anc_row.get("ppid")
+        # 2) Active Claude native subagents (<transcript_stem>/subagents/*.jsonl) and
+        #    Antigravity native subagents (<brain>/<native>/.system_generated/subagents/*.json).
+        now = time.time()
+        candidate_sids = set(session_pids.values()) | {sid for sid, _ in runtimes_snapshot}
+        brain_roots = None
+        for sid in candidate_sids:
+            backend = self._session_backend(sid)
+            if backend == "claude":
+                aid = sid.split(":")[0] if ":" in sid else self.default_account
+                native = sid.split(":")[-1]
+                tpath = self._worker_transcript(aid, native)
+                if tpath is None:
+                    continue
+                sub_dir = tpath.with_suffix("") / "subagents"
+                if not sub_dir.is_dir():
+                    continue
+                try:
+                    with os.scandir(sub_dir) as entries:
+                        for entry in entries:
+                            if not entry.name.endswith(".jsonl") or not entry.is_file(follow_symlinks=False):
+                                continue
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if now - st.st_mtime >= 600:
+                                continue
+                            state, _ = self._native_agent_state(entry.path)
+                            if state == "running":
+                                subagents[sid] = subagents.get(sid, 0) + 1
+                except OSError:
+                    continue
+            elif backend == "antigravity" and sid.startswith("agy:"):
+                native = sid[4:]
+                if not re.fullmatch(UUID_PATTERN, native):
+                    continue
+                if brain_roots is None:
+                    brain_roots = self._antigravity_brain_roots()
+                seen_sub = set()
+                for root in brain_roots:
+                    sub_dir = root / native / ".system_generated" / "subagents"
+                    if not sub_dir.is_dir():
+                        continue
+                    try:
+                        with os.scandir(sub_dir) as entries:
+                            for entry in entries:
+                                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                                    continue
+                                try:
+                                    meta = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+                                except (OSError, ValueError):
+                                    continue
+                                sub_id = meta.get("conversationId") if isinstance(meta, dict) else None
+                                if not isinstance(sub_id, str) or not re.fullmatch(UUID_PATTERN, sub_id) or sub_id in seen_sub:
+                                    continue
+                                seen_sub.add(sub_id)
+                                sub_tpath = root / sub_id / ".system_generated" / "logs" / "transcript.jsonl"
+                                try:
+                                    st = sub_tpath.stat()
+                                except OSError:
+                                    continue
+                                if now - st.st_mtime >= 120:
+                                    continue
+                                if self._antigravity_transcript_state_from_path(sub_tpath) == "running":
+                                    subagents[sid] = subagents.get(sid, 0) + 1
+                    except OSError:
+                        continue
+        # 3) Running child sessions linked via session_links (e.g. OpenCode subagents).
+        if candidate_sids:
+            try:
+                live_sids = set(session_pids.values())
+                for sid, runtime in runtimes_snapshot:
+                    if getattr(runtime, "status", None) == "busy":
+                        live_sids.add(sid)
+                keys = [self.relation_key(self._session_backend(sid), sid) for sid in candidate_sids]
+                by_parent = self.session_links.child_nodes_many(keys)
+                for sid, key in zip(candidate_sids, keys):
+                    for child_key in by_parent.get(key, ()):
+                        child_sid = self._key_session_id(child_key)
+                        if child_sid and child_sid != sid and child_sid in live_sids:
+                            subagents[sid] = subagents.get(sid, 0) + 1
+            except Exception:
+                pass
+        result = {}
+        for sid in set(subagents) | set(shells):
+            sub = subagents.get(sid, 0)
+            sh = shells.get(sid, 0)
+            if sub + sh > 0:
+                result[sid] = {"count": sub + sh, "subagents": sub, "shells": sh}
+        return result
 
     def is_background_phantom(self, backend, native):
         return (backend, native) in self.background_phantoms
@@ -14935,6 +15181,8 @@ class Bridge:
             elif backend != "claude" or sid not in registry.values():
                 matches.setdefault(sid, {"status": "active", "state": "running", "liveOnTerminal": True,
                                          "liveKind": "interactive", "backend": backend})
+        breakdown = (self._collect_background_breakdown(processes, pids, records, work)
+                     if getattr(processes, "available", True) and target is None else {})
         with self.lock:
             self.process_sessions = {
                 pid: (processes.get(pid, {}).get("started"),
@@ -14943,7 +15191,7 @@ class Bridge:
             # Only a full scan sees every registry entry. A single-session read (opening one
             # session) knows just that session's signals and would wipe the grouping of the rest.
             if getattr(processes, "available", True) and target is None:
-                self._apply_background_work(work, suppressed, phantoms, children)
+                self._apply_background_work(breakdown, suppressed, phantoms, children)
         for pid, sid in pids.items():
             if sid not in matches:
                 continue
@@ -15677,6 +15925,10 @@ class Bridge:
             return None
         path = (self.home / ".gemini" / "antigravity-cli" / "brain" /
                 native / ".system_generated" / "logs" / "transcript.jsonl")
+        return self._antigravity_transcript_state_from_path(path)
+
+    @staticmethod
+    def _antigravity_transcript_state_from_path(path):
         try:
             size = path.stat().st_size
             if size <= 0:

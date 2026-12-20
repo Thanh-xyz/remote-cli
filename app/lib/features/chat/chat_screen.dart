@@ -22,6 +22,7 @@ import '../../core/bridge/bridge_session_client.dart'
     show BridgeSessionClient, maxClaudeImageBytes, terminalBusyMessage;
 import '../../core/bridge/models.dart'
     show
+        BackgroundWork,
         RcBridgeException,
         TerminalQueueItem,
         TerminalQueueItemState,
@@ -1263,24 +1264,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       (ref.read(laneClientProvider(widget.serverId))?.supportsProviderLogin ??
           false);
 
-  Widget _backgroundWorkRow(int count) => Padding(
+  Widget _backgroundWorkBanner(BackgroundWork work) => Container(
     key: const ValueKey('background-work'),
-    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+    width: double.infinity,
+    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+    color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(
+      alpha: 0.55,
+    ),
     child: Row(
-      mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        const SizedBox(
-          width: 14,
-          height: 14,
-          child: CircularProgressIndicator(strokeWidth: 2),
+        Icon(
+          Icons.terminal_rounded,
+          size: 14,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
         ),
-        const SizedBox(width: 8),
-        Text(
-          count > 1 ? 'Đang xử lý nền… ($count)' : 'Đang xử lý nền…',
-          style: TextStyle(
-            fontSize: 12,
-            fontStyle: FontStyle.italic,
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            'Chạy nền: ${work.summaryLabel}',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+            overflow: TextOverflow.ellipsis,
           ),
         ),
       ],
@@ -1558,7 +1565,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             timeline.lastOrNull is! TurnFooter
         ? 1
         : 0;
-    final backgroundIndicator = widget.lane.backgroundWork.active ? 1 : 0;
     final preferences = ref.watch(chatPreferencesProvider(_key));
     ref.listen(chatPreferencesProvider(_key), (before, next) {
       if (before?.draft == next.draft || _text.text == next.draft) return;
@@ -1885,6 +1891,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             children: [
               if (state.liveOnTerminal &&
                   !accountLimited &&
+                  !(capabilities.terminalQueue && queueMode) &&
                   !(widget.lane.backend == AgentBackendId.claude &&
                       !state.externalReadOnly &&
                       !queueMode &&
@@ -1900,8 +1907,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                         ? 'Phiên Codex đang mở ở terminal — chỉ xem. Hãy đóng phiên terminal để tiếp tục.'
                         : !capabilities.terminalQueue
                         ? 'Phiên đang mở ở terminal.'
-                        : queueMode
-                        ? 'Phiên mở qua rcc — tin nhắn vào hàng đợi terminal, gửi khi rảnh hoặc chọn gửi ngay.'
                         : 'Phiên đang mở ở terminal. Gửi tin sẽ tiếp quản phiên; terminal cũ có thể lệch trạng thái.',
                   ),
                 ),
@@ -1932,6 +1937,60 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                 ),
                 child: Row(
                   children: [
+                    if (state.liveOnTerminal &&
+                        !accountLimited &&
+                        capabilities.terminalQueue &&
+                        queueMode)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 4),
+                        child: CupertinoButton(
+                          key: const ValueKey('terminal-live-banner'),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 3,
+                          ),
+                          minimumSize: Size.zero,
+                          color: Colors.green.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(10),
+                          onPressed: () => showCupertinoDialog<void>(
+                            context: context,
+                            builder: (dialogContext) => CupertinoAlertDialog(
+                              title: const Text('Phiên mở qua rcc'),
+                              content: const Text(
+                                'Tin nhắn sẽ vào hàng đợi terminal, gửi khi rảnh hoặc chọn dừng và gửi ngay.',
+                              ),
+                              actions: [
+                                CupertinoDialogAction(
+                                  onPressed: () => Navigator.pop(dialogContext),
+                                  child: const Text('Đóng'),
+                                ),
+                              ],
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(
+                                  color: Colors.green.shade600,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                'rcc',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.green.shade700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     Expanded(
                       child: Row(
                         mainAxisAlignment: inlineAttach
@@ -2055,6 +2114,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                   ],
                 ),
               ),
+              if (widget.lane.backgroundWork.active)
+                _backgroundWorkBanner(widget.lane.backgroundWork),
               if (state.todos.isNotEmpty)
                 ProgressCard(progress: state.progress, busy: state.active),
               Expanded(
@@ -2238,7 +2299,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                       itemCount:
                                           timeline.length +
                                           pendingIndicator +
-                                          backgroundIndicator +
                                           (state.hasOlderMessages ||
                                                   state.loadingOlder
                                               ? 1
@@ -2254,25 +2314,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
                                             : timeline.length -
                                                   timelineIndex -
                                                   1 +
-                                                  pendingIndicator +
-                                                  backgroundIndicator;
+                                                  pendingIndicator;
                                       },
                                       itemBuilder: (context, index) {
-                                        if (backgroundIndicator == 1 &&
-                                            index == 0) {
-                                          return _backgroundWorkRow(
-                                            widget.lane.backgroundWork.count,
-                                          );
-                                        }
                                         if (pendingIndicator == 1 &&
-                                            index == backgroundIndicator) {
+                                            index == 0) {
                                           return const ActivityIndicatorRow(
                                             key: ValueKey('pending-activity'),
                                           );
                                         }
-                                        index -=
-                                            pendingIndicator +
-                                            backgroundIndicator;
+                                        index -= pendingIndicator;
                                         if (index == timeline.length) {
                                           return SizedBox(
                                             key: const ValueKey('chat-older'),

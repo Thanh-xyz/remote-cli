@@ -654,9 +654,7 @@ class LaneBadges extends ConsumerWidget {
         Text('❓ Chờ trả lời (${lane.pendingQuestion})'),
       if (lane.backgroundWork.active)
         Text(
-          lane.backgroundWork.count > 1
-              ? '⏳ Đang xử lý nền (${lane.backgroundWork.count})'
-              : '⏳ Đang xử lý nền',
+          '⏳ Chạy nền: ${lane.backgroundWork.summaryLabel}',
           style: TextStyle(fontSize: 12, color: Colors.blueGrey.shade600),
         ),
       if (staleLaneLabel(lane, ref.read(staleLaneClockProvider)())

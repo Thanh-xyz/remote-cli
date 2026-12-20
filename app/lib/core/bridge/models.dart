@@ -577,13 +577,30 @@ class BridgeRulePreviewResult {
 }
 
 class BackgroundWork {
-  const BackgroundWork({this.count = 0, this.since});
+  const BackgroundWork({
+    this.count = 0,
+    this.subagents = 0,
+    this.shells = 0,
+    this.since,
+  });
   factory BackgroundWork.fromJson(dynamic value) {
     if (value is! Map) return const BackgroundWork();
-    final count = value['count'];
+    final rawCount = value['count'];
+    final rawSubagents = value['subagents'];
+    final rawShells = value['shells'];
     final since = value['since'];
+    final subagents = rawSubagents is int && rawSubagents > 0
+        ? rawSubagents
+        : 0;
+    final shells = rawShells is int && rawShells > 0 ? rawShells : 0;
+    final parsedCount = rawCount is int && rawCount > 0 ? rawCount : 0;
+    final count = parsedCount >= subagents + shells
+        ? parsedCount
+        : subagents + shells;
     return BackgroundWork(
-      count: count is int && count > 0 ? count : 0,
+      count: count,
+      subagents: subagents,
+      shells: shells,
       since: since is num && since > 0
           ? DateTime.fromMillisecondsSinceEpoch(
               (since * 1000).round(),
@@ -596,12 +613,27 @@ class BackgroundWork {
   static const none = BackgroundWork();
 
   final int count;
+  final int subagents;
+  final int shells;
   final DateTime? since;
 
   bool get active => count > 0;
 
+  String get summaryLabel {
+    final parts = <String>[
+      if (subagents > 0) '$subagents subagent',
+      if (shells > 0) '$shells shell',
+    ];
+    if (parts.isNotEmpty) return parts.join(', ');
+    if (count > 1) return '$count tác vụ nền';
+    if (count == 1) return '1 tác vụ nền';
+    return '';
+  }
+
   Map<String, dynamic> toJson() => {
     'count': count,
+    if (subagents > 0) 'subagents': subagents,
+    if (shells > 0) 'shells': shells,
     if (since != null) 'since': since!.millisecondsSinceEpoch / 1000,
   };
 }
