@@ -92,7 +92,7 @@ class _SystemScreenState extends ConsumerState<SystemScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final visible = TickerMode.of(context);
+    final visible = TickerMode.valuesOf(context).enabled;
     if (visible != _isVisible) {
       _isVisible = visible;
       _syncPolling(fetchNow: visible);
