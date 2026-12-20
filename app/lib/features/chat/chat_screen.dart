@@ -1273,12 +1273,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     ),
     child: Row(
       children: [
-        const SizedBox(
-          width: 12,
-          height: 12,
-          child: CircularProgressIndicator(strokeWidth: 2),
+        Icon(
+          Icons.terminal_rounded,
+          size: 14,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
         ),
-        const SizedBox(width: 8),
+        const SizedBox(width: 6),
         Expanded(
           child: Text(
             'Chạy nền: ${work.summaryLabel}',
