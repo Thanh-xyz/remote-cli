@@ -1067,6 +1067,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               onPressed: () => Navigator.pop(context, 'open-terminal'),
               child: const Text('Mở trên terminal PC'),
             ),
+          if (canOpenTerminal)
+            CupertinoActionSheetAction(
+              key: const ValueKey('chat-close-terminal'),
+              onPressed: () => Navigator.pop(context, 'close-terminal'),
+              child: const Text('Đóng terminal PC'),
+            ),
           if (attach != null)
             CupertinoActionSheetAction(
               onPressed: () => Navigator.pop(context, 'attach'),
@@ -1114,6 +1120,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       await _controller.reload();
     } else if (action == 'open-terminal') {
       await _openInTerminal(lane);
+    } else if (action == 'close-terminal') {
+      await _closeInTerminal(lane);
     } else if (action == 'attach' && attach != null) {
       await confirmAttachControl(context, attach: attach);
     } else if (action == 'force-close') {
@@ -1175,6 +1183,52 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Không mở được phiên trên terminal PC. Hãy thử lại.'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _closeInTerminal(Lane lane) async {
+    final bridge = ref
+        .read(bridgeTransportProvider(widget.serverId))
+        .asData
+        ?.value
+        ?.client;
+    if (bridge == null) return;
+    final prefix = '${lane.backend.name}:';
+    final localId = lane.id.startsWith(prefix)
+        ? lane.id.substring(prefix.length)
+        : lane.id;
+    try {
+      final message = await bridge.closeInTerminal(
+        localId,
+        backend: lane.backend.name,
+        directory: lane.directory,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message)),
+      );
+      unawaited(
+        Future<void>.delayed(const Duration(milliseconds: 800), () async {
+          if (!mounted) return;
+          await _controller.refresh(silent: true);
+          if (!mounted) return;
+          await ref
+              .read(terminalQueueControllerProvider(_queueKey).notifier)
+              .refresh();
+        }),
+      );
+    } on RcBridgeException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message)),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Không đóng được phiên trên terminal PC. Hãy thử lại.'),
         ),
       );
     }

@@ -46,7 +46,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.4"
+VERSION = "1.6.0"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -19917,6 +19917,198 @@ class Bridge:
             raise ApiError(503, "terminal_unavailable", "Không tìm thấy ứng dụng terminal trên PC.")
         return {"ok": True, "alreadyOpen": False, "terminal": launched, "message": "Đã mở phiên trên terminal PC."}
 
+    @staticmethod
+    def _find_user_processes():
+        """List (pid, argv) of processes owned by the current user."""
+        try:
+            out = subprocess.check_output(
+                ["ps", "-u", str(os.getuid()), "-o", "pid=,args="],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        me = os.getpid()
+        results = []
+        for line in out.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) < 2 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            if pid <= 1 or pid == me:
+                continue
+            raw = parts[1]
+            try:
+                argv = shlex.split(raw)
+            except ValueError:
+                argv = raw.split()
+            if argv:
+                results.append((pid, argv))
+        return results
+
+    @staticmethod
+    def _terminate_terminal_pids(primary_pids, fallback_pids=(), timeout=2.0):
+        """Send SIGTERM to primary_pids, wait briefly, then SIGKILL any survivors."""
+        me = os.getpid()
+        primary = []
+        for pid in primary_pids:
+            if isinstance(pid, int) and pid > 1 and pid != me and pid not in primary:
+                primary.append(pid)
+        all_pids = list(primary)
+        for pid in fallback_pids:
+            if isinstance(pid, int) and pid > 1 and pid != me and pid not in all_pids:
+                all_pids.append(pid)
+        if not all_pids:
+            return []
+        alive = []
+        for pid in primary:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                alive.append(pid)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                continue
+        if not alive:
+            for pid in all_pids:
+                if pid in primary:
+                    continue
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    alive.append(pid)
+                except OSError:
+                    continue
+        if not alive:
+            return []
+        deadline = time.monotonic() + timeout
+        remaining = list(all_pids)
+        while remaining and time.monotonic() < deadline:
+            still = []
+            for pid in remaining:
+                try:
+                    os.kill(pid, 0)
+                    still.append(pid)
+                except ProcessLookupError:
+                    continue
+                except OSError:
+                    continue
+            remaining = still
+            if remaining:
+                time.sleep(0.1)
+        for pid in remaining:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        return alive
+
+    def _runtime_pids(self):
+        """PIDs of bridge-managed headless runtimes so terminal close never kills them."""
+        pids = set()
+        with self.lock:
+            runtimes = list(getattr(self, "runtimes", {}).values())
+        for runtime in runtimes:
+            proc = getattr(runtime, "process", None) or getattr(runtime, "proc", None)
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 1:
+                pids.add(pid)
+        return pids
+
+    def close_in_terminal(self, sid, body=None):
+        payload = body if isinstance(body, dict) else {}
+        requested_backend = payload.get("backend")
+        is_opencode = (
+            requested_backend == "opencode"
+            or sid.startswith("opencode:")
+            or sid.startswith("ses_")
+        )
+        if is_opencode:
+            with self.lock:
+                self.check_open()
+            opencode_sid = sid.split(":", 1)[1] if sid.startswith("opencode:") else sid
+            if not opencode_sid or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", opencode_sid):
+                raise ApiError(400, "invalid_session_id", "Mã phiên OpenCode không hợp lệ.")
+            matched = []
+            for pid, argv in self._find_user_processes():
+                head = os.path.basename(argv[0])
+                has_opencode = head == "opencode" or any(
+                    os.path.basename(tok) == "opencode" for tok in argv[:2]
+                )
+                if not has_opencode or "serve" in argv[1:3]:
+                    continue
+                has_sid = False
+                for idx, tok in enumerate(argv[1:], start=1):
+                    if tok in ("--session", "-s") and idx + 1 < len(argv) and argv[idx + 1] == opencode_sid:
+                        has_sid = True
+                        break
+                    if tok in (f"--session={opencode_sid}", f"-s={opencode_sid}"):
+                        has_sid = True
+                        break
+                if has_sid:
+                    matched.append(pid)
+            closed = self._terminate_terminal_pids(matched)
+            if not closed:
+                return {"ok": True, "closed": False, "message": "Phiên này hiện không mở trên terminal PC."}
+            return {"ok": True, "closed": True, "pids": closed, "message": "Đã đóng phiên trên terminal PC."}
+
+        with self.lock:
+            self.check_open()
+            session = self.session(sid)
+            backend = session.get("backend")
+            if backend not in ("antigravity", "claude"):
+                raise ApiError(400, "unsupported_capability", "CLI này chưa hỗ trợ đóng terminal PC.")
+
+        primary_pids = []
+        fallback_pids = []
+        found = self.terminal_queue.find(session)
+        if found is not None:
+            sock_path, _status = found
+            for terminal in self.terminal_queue.terminals():
+                if terminal.get("socket") == sock_path:
+                    wrapper_pid = terminal.get("wrapper")
+                    child_pid = terminal.get("pid")
+                    if isinstance(wrapper_pid, int) and wrapper_pid > 1:
+                        primary_pids.append(wrapper_pid)
+                    if isinstance(child_pid, int) and child_pid > 1:
+                        fallback_pids.append(child_pid)
+                    break
+
+        if not primary_pids:
+            excluded = self._runtime_pids()
+            if backend == "antigravity":
+                native = self.agy.conversation(sid)
+                if native and re.fullmatch(UUID_PATTERN, native):
+                    for pid, argv in self._find_user_processes():
+                        if pid in excluded:
+                            continue
+                        head = os.path.basename(argv[0])
+                        is_agy = head in ("agy", "antigravity") or any(
+                            os.path.basename(tok) in ("agy", "antigravity") for tok in argv[:3]
+                        )
+                        if is_agy and native in argv[1:]:
+                            primary_pids.append(pid)
+            else:
+                native = session.get("nativeId") or (sid.split(":", 1)[1] if ":" in sid else sid)
+                if native and re.fullmatch(UUID_PATTERN, native):
+                    for pid, argv in self._find_user_processes():
+                        if pid in excluded:
+                            continue
+                        head = os.path.basename(argv[0])
+                        is_claude = head == "claude" or any(
+                            os.path.basename(tok) == "claude" for tok in argv[:3]
+                        )
+                        if is_claude and native in argv[1:]:
+                            primary_pids.append(pid)
+
+        closed = self._terminate_terminal_pids(primary_pids, fallback_pids=fallback_pids)
+        if not closed:
+            return {"ok": True, "closed": False, "message": "Phiên này hiện không mở trên terminal PC."}
+        return {"ok": True, "closed": True, "pids": closed, "message": "Đã đóng phiên trên terminal PC."}
+
     def automation_backend(self, sid):
         head = sid.split(":", 1)[0]
         if head in ("codex", "cdx"):
@@ -22352,7 +22544,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/sessions/:id/messages", "/sessions/:id/resume-at", "/sessions/:id/queue",
                   "/sessions/:id/automation",
                   "/sessions/:id/queue/:id", "/sessions/:id/prompt", "/sessions/:id/compact",
-                  "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/open-terminal", "/sessions/:id/recover",
+                  "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/open-terminal", "/sessions/:id/close-terminal", "/sessions/:id/recover",
                   "/sessions/:id/view", "/sessions/:id/attach", "/sessions/:id/detach")
         for route in routes:
             template = route.strip("/").split("/")
@@ -22691,6 +22883,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "open-terminal":
                     body = self.body() if self.headers.get("Content-Length", "0") != "0" else {}
                     self.respond(200, bridge.open_in_terminal(path[1], body=body))
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "close-terminal":
+                    body = self.body() if self.headers.get("Content-Length", "0") != "0" else {}
+                    self.respond(200, bridge.close_in_terminal(path[1], body=body))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "recover":
                     self.respond(200, bridge.recover(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "queue":
