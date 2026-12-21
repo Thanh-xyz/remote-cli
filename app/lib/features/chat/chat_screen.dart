@@ -185,7 +185,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
   bool _newMessages = false;
   bool _pickingImage = false;
   bool _sendNow = false;
-  bool _resyncing = false;
   String? _lastScannedMessageId;
   int _lastScannedPartCount = 0;
   late final PortPreviewManager _portPreview;
@@ -979,24 +978,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     }
   }
 
-  Future<void> _resync() async {
-    if (_resyncing) return;
-    setState(() => _resyncing = true);
-    try {
-      await ref
-          .read(connectionManagerProvider.notifier)
-          .resync(widget.serverId, force: true);
-      if (!mounted) return;
-      ref.invalidate(bridgeTransportProvider(widget.serverId));
-      await Future.wait([
-        _controller.refresh(),
-        ref.read(lanesControllerProvider(widget.serverId).notifier).refresh(),
-      ]);
-    } finally {
-      if (mounted) setState(() => _resyncing = false);
-    }
-  }
-
   Future<void> _chooseModel(ChatState state, ChatModel? model) async {
     final chosen = await showChatModelPicker(
       context: context,
@@ -1101,11 +1082,17 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
             child: const Text('Chuyển tài khoản/CLI…'),
           ),
           for (final entry in const [
+            ('preview', 'Mở Preview / Danh sách cổng'),
             ('reload', 'Tải lại chat'),
             ('install', 'Cài provider…'),
             ('remove', 'Gỡ provider…'),
             ('profiles', 'Hồ sơ provider'),
-          ].where((entry) => entry.$1 == 'reload' || _supportsProviderLogin))
+          ].where(
+            (entry) =>
+                entry.$1 == 'preview' ||
+                entry.$1 == 'reload' ||
+                _supportsProviderLogin,
+          ))
             CupertinoActionSheetAction(
               onPressed: () => Navigator.pop(context, entry.$1),
               child: Text(entry.$2),
@@ -1118,7 +1105,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ),
     );
     if (!mounted || action == null) return;
-    if (action == 'reload') {
+    if (action == 'preview') {
+      final sid = Uri.encodeQueryComponent(widget.lane.id);
+      final srv = Uri.encodeQueryComponent(widget.serverId);
+      context.push('/servers/$srv/ports?sessionId=$sid');
+    } else if (action == 'reload') {
       await _controller.reload();
     } else if (action == 'open-terminal') {
       await _openInTerminal(lane);
@@ -1770,8 +1761,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final previewPorts = ref.watch(
       portPreviewProvider(widget.serverId).select((s) => s.ports),
     );
+    final recentMessages = state.messages.length > 15
+        ? state.messages.sublist(state.messages.length - 15)
+        : state.messages;
+    final sessionMentionedPorts = <int>{};
+    for (final msg in recentMessages) {
+      for (final part in msg.parts) {
+        if (part.text.isNotEmpty) {
+          sessionMentionedPorts.addAll(
+            extractLocalhostPortsFromText(part.text),
+          );
+        }
+        final output = part.toolState['output'];
+        if (output is String && output.isNotEmpty) {
+          sessionMentionedPorts.addAll(extractLocalhostPortsFromText(output));
+        }
+      }
+    }
     final lanePorts = previewPorts
-        .where((p) => portMatchesProject(p, widget.lane.directory))
+        .where(
+          (p) =>
+              portMatchesProject(p, widget.lane.directory) ||
+              portMatchesProject(p, widget.lane.projectRoot) ||
+              sessionMentionedPorts.contains(p.port),
+        )
         .toList();
     if (state.messages.isNotEmpty) {
       final latest = state.messages.last;
@@ -1853,36 +1866,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               ),
             ],
           ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Tooltip(
-                message: 'Đồng bộ',
-                child: CupertinoButton(
-                  key: const ValueKey('chat-resync'),
-                  padding: EdgeInsets.zero,
-                  minimumSize: const Size(38, 44),
-                  onPressed: _resyncing ? null : _resync,
-                  child: _resyncing
-                      ? const CupertinoActivityIndicator(radius: 9)
-                      : const Icon(
-                          Icons.sync_rounded,
-                          size: 21,
-                          semanticLabel: 'Đồng bộ',
-                        ),
-                ),
-              ),
-              CupertinoButton(
-                padding: EdgeInsets.zero,
-                minimumSize: const Size(38, 44),
-                onPressed: () =>
-                    _more(attach: canAttach && !inlineAttach ? attach : null),
-                child: const Icon(
-                  Icons.more_horiz_rounded,
-                  semanticLabel: 'Thêm thao tác',
-                ),
-              ),
-            ],
+          trailing: CupertinoButton(
+            padding: EdgeInsets.zero,
+            minimumSize: const Size(38, 44),
+            onPressed: () =>
+                _more(attach: canAttach && !inlineAttach ? attach : null),
+            child: const Icon(
+              Icons.more_horiz_rounded,
+              semanticLabel: 'Thêm thao tác',
+            ),
           ),
         ),
         child: SafeArea(

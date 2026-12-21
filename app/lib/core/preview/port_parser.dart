@@ -46,7 +46,7 @@ class ListeningPort {
 final _ssProcessPattern = RegExp(r'\(\("([^"]+)"\s*,\s*pid=(\d+)');
 final _ssAnyPidPattern = RegExp(r'pid=(\d+)');
 final _localUrlPattern = RegExp(
-  r'''(?:https?://)?(?:\[::1\]|localhost|127\.0\.0\.1|0\.0\.0\.0):(\d+)(?=[/\s?#"'<>)\],;]|$)''',
+  r'''(?:https?://)?(?:\[::1\]|localhost|127\.0\.0\.1|0\.0\.0\.0):(\d+)(?=[/\s?#"'<>)\],;\-]|$)''',
   caseSensitive: false,
 );
 
@@ -163,6 +163,41 @@ List<ListeningPort> parseLsofOutput(String stdout) {
   return results;
 }
 
+/// Parses `docker ps --format '{{.Names}}\t{{.Ports}}\t{{.Label "com.docker.compose.project.working_dir"}}'`
+/// into listening TCP ports published on the host.
+List<ListeningPort> parseDockerPsOutput(String stdout) {
+  final results = <ListeningPort>[];
+  for (final rawLine in stdout.split('\n')) {
+    final line = rawLine.trim();
+    if (line.isEmpty) continue;
+    final cols = line.split('\t');
+    if (cols.length < 2) continue;
+    final name = cols[0].trim();
+    final portsField = cols[1].trim();
+    final workingDir = cols.length >= 3 ? cols[2].trim() : '';
+    if (portsField.isEmpty) continue;
+    for (final entry in portsField.split(',')) {
+      final segment = entry.trim();
+      final arrow = segment.indexOf('->');
+      if (arrow <= 0) continue;
+      final target = segment.substring(arrow + 2).toLowerCase();
+      if (target.contains('/udp')) continue;
+      final hostPart = segment.substring(0, arrow).trim();
+      final hostPort = splitHostPort(hostPart);
+      if (hostPort == null) continue;
+      results.add(
+        ListeningPort(
+          port: hostPort.port,
+          bindAddress: hostPort.address,
+          process: name.isNotEmpty ? 'docker:$name' : 'docker',
+          cwd: workingDir.isNotEmpty ? workingDir : null,
+        ),
+      );
+    }
+  }
+  return results;
+}
+
 /// Known non-dev-server processes (AI CLIs, IDEs, system daemons, databases)
 /// that should be excluded from automatic port discovery.
 const Set<String> ignoredPreviewProcesses = {
@@ -236,9 +271,13 @@ List<ListeningPort> filterListeningPorts(
       byPort[item.port] = item;
       continue;
     }
+    final isDockerNew = item.process?.startsWith('docker:') == true;
+    final isDockerProxyOld = existing.process?.toLowerCase() == 'docker-proxy';
     final preferNew =
         (existing.pid == null && item.pid != null) ||
         (existing.process == null && item.process != null) ||
+        (existing.cwd == null && item.cwd != null) ||
+        (isDockerNew && isDockerProxyOld) ||
         (existing.bindAddress == '::1' && item.bindAddress != '::1');
     if (preferNew) {
       byPort[item.port] = ListeningPort(
@@ -246,7 +285,9 @@ List<ListeningPort> filterListeningPorts(
         bindAddress:
             existing.bindAddress != '::1' ? existing.bindAddress : item.bindAddress,
         pid: item.pid ?? existing.pid,
-        process: item.process ?? existing.process,
+        process: (isDockerNew && (existing.process == null || isDockerProxyOld))
+            ? item.process
+            : (item.process ?? existing.process),
         cwd: item.cwd ?? existing.cwd,
       );
     }

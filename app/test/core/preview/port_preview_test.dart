@@ -281,6 +281,28 @@ Also:    https://127.0.0.1:3001?foo=bar
       expect(find.byKey(const ValueKey('manual-port-input')), findsOneWidget);
       expect(find.text(':5173'), findsOneWidget);
     });
+
+    test('parseDockerPsOutput discovers Compose working dir and merges over docker-proxy', () {
+      const dockerOut =
+          'web-app\t0.0.0.0:3000->3000/tcp, [::]:3000->3000/tcp, 53/udp\t/home/thanh/my-web\n'
+          'api-only\t127.0.0.1:8080->80/tcp, 8000/tcp\t\n';
+      final dockerPorts = parseDockerPsOutput(dockerOut);
+      final ssPorts = parseSsOutput(
+        'LISTEN 0 128 0.0.0.0:3000 0.0.0.0:* users:(("docker-proxy",pid=999,fd=4))\n'
+        'LISTEN 0 128 127.0.0.1:8080 0.0.0.0:*\n',
+      );
+      final merged = filterListeningPorts([...ssPorts, ...dockerPorts]);
+
+      expect(merged.map((p) => p.port).toList(), [3000, 8080]);
+      expect(merged[0].process, 'docker:web-app');
+      expect(merged[0].cwd, '/home/thanh/my-web');
+      expect(portMatchesProject(merged[0], '/home/thanh/my-web'), isTrue);
+      expect(merged[1].process, 'docker:api-only');
+      expect(
+        extractLocalhostPortsFromText('0.0.0.0:3000->3000/tcp'),
+        contains(3000),
+      );
+    });
   });
 }
 

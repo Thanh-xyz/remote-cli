@@ -1052,3 +1052,181 @@ class RcBridgeException implements Exception {
   @override
   String toString() => 'RcBridgeException($code): $message';
 }
+
+class SystemBattery {
+  const SystemBattery({required this.percent, required this.status});
+
+  factory SystemBattery.fromJson(Map<String, dynamic> json) => SystemBattery(
+    percent: (json['percent'] as num?)?.toInt() ?? 0,
+    status: json['status'] as String? ?? '',
+  );
+
+  final int percent;
+  final String status;
+}
+
+class SystemCpuStats {
+  const SystemCpuStats({
+    required this.cores,
+    this.percent,
+    this.loadAvg = const [],
+    this.temperatureC,
+  });
+
+  factory SystemCpuStats.fromJson(Map<String, dynamic> json) {
+    final rawLoad = json['loadAvg'];
+    return SystemCpuStats(
+      percent: (json['percent'] as num?)?.toDouble(),
+      cores: (json['cores'] as num?)?.toInt() ?? 1,
+      loadAvg: rawLoad is List
+          ? [for (final value in rawLoad) if (value is num) value.toDouble()]
+          : const [],
+      temperatureC: (json['temperatureC'] as num?)?.toDouble(),
+    );
+  }
+
+  final double? percent;
+  final int cores;
+  final List<double> loadAvg;
+  final double? temperatureC;
+}
+
+class SystemMemoryStats {
+  const SystemMemoryStats({
+    required this.totalBytes,
+    required this.usedBytes,
+    required this.availableBytes,
+    required this.percent,
+    this.swapTotalBytes = 0,
+    this.swapUsedBytes = 0,
+    this.swapPercent = 0,
+  });
+
+  factory SystemMemoryStats.fromJson(Map<String, dynamic> json) =>
+      SystemMemoryStats(
+        totalBytes: (json['totalBytes'] as num?)?.toInt() ?? 0,
+        usedBytes: (json['usedBytes'] as num?)?.toInt() ?? 0,
+        availableBytes: (json['availableBytes'] as num?)?.toInt() ?? 0,
+        percent: (json['percent'] as num?)?.toDouble() ?? 0,
+        swapTotalBytes: (json['swapTotalBytes'] as num?)?.toInt() ?? 0,
+        swapUsedBytes: (json['swapUsedBytes'] as num?)?.toInt() ?? 0,
+        swapPercent: (json['swapPercent'] as num?)?.toDouble() ?? 0,
+      );
+
+  final int totalBytes;
+  final int usedBytes;
+  final int availableBytes;
+  final double percent;
+  final int swapTotalBytes;
+  final int swapUsedBytes;
+  final double swapPercent;
+}
+
+class SystemDiskStats {
+  const SystemDiskStats({
+    required this.mount,
+    required this.totalBytes,
+    required this.usedBytes,
+    required this.freeBytes,
+    required this.percent,
+  });
+
+  factory SystemDiskStats.fromJson(Map<String, dynamic> json) =>
+      SystemDiskStats(
+        mount: json['mount'] as String? ?? '/',
+        totalBytes: (json['totalBytes'] as num?)?.toInt() ?? 0,
+        usedBytes: (json['usedBytes'] as num?)?.toInt() ?? 0,
+        freeBytes: (json['freeBytes'] as num?)?.toInt() ?? 0,
+        percent: (json['percent'] as num?)?.toDouble() ?? 0,
+      );
+
+  final String mount;
+  final int totalBytes;
+  final int usedBytes;
+  final int freeBytes;
+  final double percent;
+}
+
+class SystemProcessStat {
+  const SystemProcessStat({
+    required this.pid,
+    required this.name,
+    required this.cpuPercent,
+    required this.memoryBytes,
+  });
+
+  factory SystemProcessStat.fromJson(Map<String, dynamic> json) =>
+      SystemProcessStat(
+        pid: (json['pid'] as num?)?.toInt() ?? 0,
+        name: json['name'] as String? ?? '',
+        cpuPercent: (json['cpuPercent'] as num?)?.toDouble() ?? 0,
+        memoryBytes: (json['memoryBytes'] as num?)?.toInt() ?? 0,
+      );
+
+  final int pid;
+  final String name;
+  final double cpuPercent;
+  final int memoryBytes;
+}
+
+class SystemStats {
+  const SystemStats({
+    required this.hostname,
+    required this.os,
+    required this.kernel,
+    required this.arch,
+    required this.cpu,
+    required this.memory,
+    this.uptimeSeconds,
+    this.battery,
+    this.disks = const [],
+    this.topCpu = const [],
+    this.topMemory = const [],
+    this.collectedAt,
+  });
+
+  factory SystemStats.fromJson(Map<String, dynamic> json) {
+    final rawBattery = json['battery'];
+    final rawDisks = json['disks'];
+    final rawTopCpu = json['topCpu'];
+    final rawTopMem = json['topMemory'];
+    final collectedMs = (json['collectedAt'] as num?)?.toInt();
+    return SystemStats(
+      hostname: json['hostname'] as String? ?? '',
+      os: json['os'] as String? ?? '',
+      kernel: json['kernel'] as String? ?? '',
+      arch: json['arch'] as String? ?? '',
+      uptimeSeconds: (json['uptimeSeconds'] as num?)?.toInt(),
+      battery: rawBattery is Map
+          ? SystemBattery.fromJson(bridgeObject(rawBattery))
+          : null,
+      cpu: SystemCpuStats.fromJson(bridgeObject(json['cpu'])),
+      memory: SystemMemoryStats.fromJson(bridgeObject(json['memory'])),
+      disks: rawDisks is List
+          ? [for (final row in rawDisks) SystemDiskStats.fromJson(bridgeObject(row))]
+          : const [],
+      topCpu: rawTopCpu is List
+          ? [for (final row in rawTopCpu) SystemProcessStat.fromJson(bridgeObject(row))]
+          : const [],
+      topMemory: rawTopMem is List
+          ? [for (final row in rawTopMem) SystemProcessStat.fromJson(bridgeObject(row))]
+          : const [],
+      collectedAt: collectedMs != null
+          ? DateTime.fromMillisecondsSinceEpoch(collectedMs)
+          : null,
+    );
+  }
+
+  final String hostname;
+  final String os;
+  final String kernel;
+  final String arch;
+  final int? uptimeSeconds;
+  final SystemBattery? battery;
+  final SystemCpuStats cpu;
+  final SystemMemoryStats memory;
+  final List<SystemDiskStats> disks;
+  final List<SystemProcessStat> topCpu;
+  final List<SystemProcessStat> topMemory;
+  final DateTime? collectedAt;
+}

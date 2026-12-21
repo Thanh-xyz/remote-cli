@@ -11014,6 +11014,198 @@ class OpenCodePermissions:
         self.thread.join(timeout=1)
 
 
+def _parse_proc_stat_cpu(text):
+    """Parse aggregate CPU (total, idle) jiffies from /proc/stat text."""
+    for line in text.splitlines():
+        if line.startswith("cpu "):
+            parts = line.split()[1:]
+            values = []
+            for token in parts:
+                try:
+                    values.append(int(token))
+                except ValueError:
+                    return None
+            if len(values) < 4:
+                return None
+            idle = values[3] + (values[4] if len(values) > 4 else 0)
+            total = sum(values)
+            return total, idle
+    return None
+
+
+def _compute_cpu_percent(prev_sample, curr_sample):
+    """Compute CPU utilization percentage (0..100) from two (total, idle) samples."""
+    if not prev_sample or not curr_sample:
+        return None
+    delta_total = curr_sample[0] - prev_sample[0]
+    delta_idle = curr_sample[1] - prev_sample[1]
+    if delta_total <= 0:
+        return 0.0
+    busy = max(0, delta_total - delta_idle)
+    return round(min(100.0, max(0.0, (busy / delta_total) * 100.0)), 1)
+
+
+def _parse_proc_meminfo(text):
+    """Parse RAM and Swap metrics (in bytes) from /proc/meminfo text."""
+    values = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        tokens = rest.strip().split()
+        if not tokens:
+            continue
+        try:
+            amount = int(tokens[0])
+        except ValueError:
+            continue
+        unit = tokens[1].lower() if len(tokens) > 1 else "kb"
+        values[key] = amount * 1024 if unit == "kb" else amount
+    total = values.get("MemTotal", 0)
+    if "MemAvailable" in values:
+        available = values["MemAvailable"]
+    else:
+        available = values.get("MemFree", 0) + values.get("Buffers", 0) + values.get("Cached", 0)
+    available = min(total, max(0, available))
+    used = max(0, total - available)
+    percent = round((used / total) * 100.0, 1) if total > 0 else 0.0
+    swap_total = values.get("SwapTotal", 0)
+    swap_free = min(swap_total, max(0, values.get("SwapFree", 0)))
+    swap_used = max(0, swap_total - swap_free)
+    swap_percent = round((swap_used / swap_total) * 100.0, 1) if swap_total > 0 else 0.0
+    return {
+        "totalBytes": total,
+        "usedBytes": used,
+        "availableBytes": available,
+        "percent": percent,
+        "swapTotalBytes": swap_total,
+        "swapUsedBytes": swap_used,
+        "swapPercent": swap_percent,
+    }
+
+
+def _parse_ps_processes(text, limit=5):
+    """Parse `ps -eo pid=,comm=,pcpu=,rss=` into topCpu and topMemory lists."""
+    rows = []
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            cpu = float(parts[-2])
+            rss_kb = int(parts[-1])
+        except ValueError:
+            continue
+        name = " ".join(parts[1:-2]).strip()
+        if not name or name == "ps":
+            continue
+        if rss_kb <= 0 and cpu <= 0:
+            continue
+        rows.append({
+            "pid": pid,
+            "name": name,
+            "cpuPercent": round(cpu, 1),
+            "memoryBytes": rss_kb * 1024,
+        })
+    top_cpu = sorted(rows, key=lambda r: (r["cpuPercent"], r["memoryBytes"]), reverse=True)[:limit]
+    top_mem = sorted(rows, key=lambda r: (r["memoryBytes"], r["cpuPercent"]), reverse=True)[:limit]
+    return top_cpu, top_mem
+
+
+def _read_os_pretty_name():
+    try:
+        for line in Path("/etc/os-release").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("PRETTY_NAME="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    try:
+        uname = os.uname()
+        return f"{uname.sysname} {uname.release}"
+    except AttributeError:
+        return sys.platform
+
+
+def _read_cpu_temperature():
+    """Return CPU temperature in Celsius from Linux thermal/hwmon sysfs, or None."""
+    preferred = ("x86_pkg_temp", "coretemp", "k10temp", "zenpower", "cpu-thermal", "soc_thermal", "acpitz")
+    candidates = []
+    thermal_root = Path("/sys/class/thermal")
+    if thermal_root.is_dir():
+        for zone in sorted(thermal_root.glob("thermal_zone*")):
+            try:
+                raw_temp = int((zone / "temp").read_text(encoding="utf-8").strip())
+                zone_type = (zone / "type").read_text(encoding="utf-8").strip().lower()
+            except (OSError, ValueError):
+                continue
+            temp_c = raw_temp / 1000.0 if raw_temp > 1000 else float(raw_temp)
+            if 5.0 <= temp_c <= 125.0:
+                rank = next((i for i, name in enumerate(preferred) if name in zone_type), len(preferred))
+                candidates.append((rank, -temp_c, round(temp_c, 1)))
+    if not candidates:
+        hwmon_root = Path("/sys/class/hwmon")
+        if hwmon_root.is_dir():
+            for hw in sorted(hwmon_root.glob("hwmon*")):
+                try:
+                    name = (hw / "name").read_text(encoding="utf-8").strip().lower()
+                except OSError:
+                    name = ""
+                if not any(tag in name for tag in ("coretemp", "k10temp", "zenpower", "cpu", "acpitz")):
+                    continue
+                for temp_file in sorted(hw.glob("temp*_input")):
+                    try:
+                        raw_temp = int(temp_file.read_text(encoding="utf-8").strip())
+                    except (OSError, ValueError):
+                        continue
+                    temp_c = raw_temp / 1000.0 if raw_temp > 1000 else float(raw_temp)
+                    if 5.0 <= temp_c <= 125.0:
+                        candidates.append((0, -temp_c, round(temp_c, 1)))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][2]
+
+
+def _read_battery_status():
+    """Return battery dict {percent, status} if present, else None."""
+    ps_root = Path("/sys/class/power_supply")
+    if not ps_root.is_dir():
+        return None
+    for entry in sorted(ps_root.glob("BAT*")):
+        try:
+            capacity = int((entry / "capacity").read_text(encoding="utf-8").strip())
+            status = (entry / "status").read_text(encoding="utf-8").strip()
+            return {"percent": max(0, min(100, capacity)), "status": status}
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _read_disk_usage():
+    """Return disk usage for / and /home (if /home is on a separate filesystem)."""
+    disks = []
+    seen_devs = set()
+    for mount in ("/", "/home"):
+        try:
+            st = os.stat(mount)
+            if st.st_dev in seen_devs:
+                continue
+            seen_devs.add(st.st_dev)
+            usage = shutil.disk_usage(mount)
+        except OSError:
+            continue
+        percent = round((usage.used / usage.total) * 100.0, 1) if usage.total > 0 else 0.0
+        disks.append({
+            "mount": mount,
+            "totalBytes": usage.total,
+            "usedBytes": usage.used,
+            "freeBytes": usage.free,
+            "percent": percent,
+        })
+    return disks
+
+
 class Bridge:
     # Defaults keep instances built via object.__new__ (test fixtures) safe before
     # a scan replaces them. Immutable/never-mutated-in-place so they cannot leak.
@@ -11024,6 +11216,7 @@ class Bridge:
     background_pending = ()
     _native_map_generation = 0
     _native_map_cache = None
+    _cpu_sample = None
 
     def __init__(self, password, state=None, projects=None, binary=None, idle_seconds=600,
                  permission_seconds=1800, heartbeat_seconds=5, agy_binary=None, agy_env=None,
@@ -15560,6 +15753,83 @@ class Bridge:
         except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
             pass  # Unknown/older CLI stays disabled; never try a prompt as a probe.
         return result
+
+    def system_stats(self, limit=5):
+        """Collect host system metrics (CPU, RAM/Swap, Disk, Uptime, Battery, Top processes)."""
+        try:
+            stat_text = Path("/proc/stat").read_text(encoding="utf-8", errors="replace")
+            sample = _parse_proc_stat_cpu(stat_text)
+        except OSError:
+            sample = None
+        prev = getattr(self, "_cpu_sample", None)
+        if sample is not None and prev is None:
+            time.sleep(0.12)
+            try:
+                sample2 = _parse_proc_stat_cpu(Path("/proc/stat").read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                sample2 = None
+            cpu_percent = _compute_cpu_percent(sample, sample2) if sample2 is not None else 0.0
+            self._cpu_sample = sample2 or sample
+        elif sample is not None:
+            cpu_percent = _compute_cpu_percent(prev, sample)
+            self._cpu_sample = sample
+        else:
+            cpu_percent = None
+
+        try:
+            load_parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()[:3]
+            load_avg = [round(float(x), 2) for x in load_parts]
+        except (OSError, ValueError):
+            load_avg = []
+
+        try:
+            uptime_seconds = int(float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0]))
+        except (OSError, ValueError, IndexError):
+            uptime_seconds = None
+
+        try:
+            memory = _parse_proc_meminfo(Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            memory = {
+                "totalBytes": 0, "usedBytes": 0, "availableBytes": 0, "percent": 0.0,
+                "swapTotalBytes": 0, "swapUsedBytes": 0, "swapPercent": 0.0,
+            }
+
+        try:
+            ps_out = subprocess.run(
+                ["ps", "-eo", "pid=,comm=,pcpu=,rss="],
+                capture_output=True, text=True, timeout=3, check=False,
+            ).stdout
+            top_cpu, top_memory = _parse_ps_processes(ps_out, limit=limit)
+        except (OSError, subprocess.SubprocessError):
+            top_cpu, top_memory = [], []
+
+        try:
+            uname = os.uname()
+            kernel = uname.release
+            arch = uname.machine
+        except AttributeError:
+            kernel, arch = "", ""
+
+        return {
+            "hostname": socket.gethostname(),
+            "os": _read_os_pretty_name(),
+            "kernel": kernel,
+            "arch": arch,
+            "uptimeSeconds": uptime_seconds,
+            "battery": _read_battery_status(),
+            "cpu": {
+                "percent": cpu_percent,
+                "cores": os.cpu_count() or 1,
+                "loadAvg": load_avg,
+                "temperatureC": _read_cpu_temperature(),
+            },
+            "memory": memory,
+            "disks": _read_disk_usage(),
+            "topCpu": top_cpu,
+            "topMemory": top_memory,
+            "collectedAt": int(self.clock() * 1000),
+        }
 
     def info(self, check_auth=True, include_codex=False):
         deadline = time.monotonic() + 1 if check_auth else 0
@@ -21898,7 +22168,7 @@ class Handler(BaseHTTPRequestHandler):
             parts = [unquote(part) for part in urlsplit(self.path).path.strip("/").split("/")]
         except (ValueError, AttributeError):
             return "/:id"
-        routes = ("/events", "/info", "/codex/recovery", "/upgrade/prepare", "/accounts", "/permissions", "/models", "/commands", "/sessions",
+        routes = ("/events", "/info", "/system/stats", "/codex/recovery", "/upgrade/prepare", "/accounts", "/permissions", "/models", "/commands", "/sessions",
                   "/session-links", "/session-links/check", "/session-links/protect", "/session-links/tree", "/projects/resolve",
                   "/sessions/disk", "/sessions/disk/delete", "/sessions/:id", "/accounts/:id",
                   "/accounts/:id/usage", "/accounts/:id/restore", "/accounts/:id/logout",
@@ -22067,6 +22337,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET":
                 if path == ["events"]:
                     self.events()
+                    return
+                if path == ["system", "stats"]:
+                    self.respond(200, bridge.system_stats())
                     return
                 if path == ["info"]:
                     result = bridge.info(check_auth=query.get("auth") != ["false"],

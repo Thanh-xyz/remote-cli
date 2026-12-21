@@ -185,15 +185,7 @@ private struct LaneRowView: View {
           }
         }
       }
-      Spacer(minLength: 4)
-      if lane.phase == "running", let started = lane.startedAtEpochSeconds {
-        let safeStart = min(Date(), Date(timeIntervalSince1970: started))
-        Text(safeStart, style: .timer)
-          .font(.caption2.monospacedDigit())
-          .foregroundStyle(Color.white.opacity(0.85))
-          .multilineTextAlignment(.trailing)
-          .frame(minWidth: 40, alignment: .trailing)
-      }
+      Spacer(minLength: 0)
     }
   }
 

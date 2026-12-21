@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_cli/core/agents/agent_backend_id.dart';
+import 'package:remote_cli/core/bridge/models.dart' show BackgroundWork;
 import 'package:remote_cli/core/connection/connection_manager.dart';
 import 'package:remote_cli/core/live_status/live_status_channel.dart';
 import 'package:remote_cli/core/live_status/live_status_controller.dart';
@@ -59,6 +60,7 @@ Lane _lane({
   DateTime? lastReplyAt,
   AgentBackendId backend = AgentBackendId.claude,
   String? activity,
+  BackgroundWork backgroundWork = BackgroundWork.none,
 }) => Lane(
   id: id,
   title: title,
@@ -74,6 +76,7 @@ Lane _lane({
       : AssistantResponse(at: lastReplyAt, id: 'm1'),
   backend: backend,
   activity: activity,
+  backgroundWork: backgroundWork,
 );
 
 void main() {
@@ -82,6 +85,9 @@ void main() {
       final now = DateTime(2026, 12, 18, 12, 0, 0);
       final summary = LiveStatusSummary.from(
         now: now,
+        completedRecently: {
+          'srv-a:s-done': now.subtract(const Duration(minutes: 1)),
+        },
         connections: const {
           'srv-a': ConnectionStatus.ready,
           'srv-b': ConnectionStatus.ready,
@@ -162,6 +168,49 @@ void main() {
       expect(summary.connectionState, LiveConnectionState.reconnecting);
       expect(summary.headline, 'Đang kết nối lại…');
       expect(summary.lanes.first.title, 'billing-api');
+    });
+
+    test('subagents count as running, shells do not block completion, and stale idle lanes are ignored', () {
+      final now = DateTime(2026, 12, 18, 12, 0, 0);
+      final summary = LiveStatusSummary.from(
+        now: now,
+        completedRecently: {
+          'srv-a:s-shell-done': now.subtract(const Duration(seconds: 30)),
+        },
+        connections: const {'srv-a': ConnectionStatus.ready},
+        serverLanes: {
+          'srv-a': [
+            _lane(
+              id: 's-subagent',
+              title: 'Has background subagent',
+              updatedAt: now.subtract(const Duration(seconds: 10)),
+              backgroundWork: const BackgroundWork(count: 2, subagents: 2),
+            ),
+            _lane(
+              id: 's-shell-done',
+              title: 'Finished with shell running',
+              updatedAt: now.subtract(const Duration(seconds: 30)),
+              backgroundWork: const BackgroundWork(count: 1, shells: 1),
+            ),
+            _lane(
+              id: 's-idle-old',
+              title: 'Old idle lane',
+              updatedAt: now.subtract(const Duration(seconds: 5)),
+              lastReplyAt: now.subtract(const Duration(seconds: 5)),
+            ),
+          ],
+        },
+      );
+
+      expect(summary.running, 1);
+      expect(summary.doneRecently, 1);
+      expect(summary.lanes.map((l) => l.sessionId).toList(), [
+        's-subagent',
+        's-shell-done',
+      ]);
+      expect(summary.lanes.first.detail, '2 subagent');
+      expect(summary.lanes.last.detail, '1 shell');
+      expect(summary.lanes.first.startedAt, isNull);
     });
   });
 

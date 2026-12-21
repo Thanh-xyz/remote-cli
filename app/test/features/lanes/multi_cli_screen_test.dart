@@ -434,7 +434,7 @@ void main() {
   });
 
   testWidgets(
-    'Claude account labels, account filters and terminal activity are visible',
+    'Claude account labels and terminal activity are visible without account filter row',
     (tester) async {
       final container = await setup(tester, withAccounts: true);
       await tester.pumpWidget(
@@ -446,17 +446,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('claude-account-filters')),
-        findsOneWidget,
+        findsNothing,
       );
-      await tester.tap(find.byKey(const ValueKey('account-filter-one/a')));
-      await tester.pumpAndSettle();
       expect(find.text('Rà soát đăng nhập'), findsOneWidget);
-      expect(find.text('Sửa API'), findsNothing);
       expect(find.text('Đang chạy ở terminal'), findsOneWidget);
       expect(find.text('claude3'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('account-filter-one/b')));
-      await tester.pumpAndSettle();
-      expect(find.text('Rà soát đăng nhập'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('filter-two')));
       await tester.pumpAndSettle();
       expect(
