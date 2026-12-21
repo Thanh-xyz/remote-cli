@@ -42,6 +42,7 @@ import 'bridge_connection_provider.dart';
 import 'claude_accounts.dart';
 import 'claude_account_picker.dart';
 import 'bridge_keychain_warning.dart';
+import 'opencode_update_banner.dart';
 import 'session_polling.dart';
 import '../../core/notify/notification_banner.dart';
 import '../../core/agents/project_label.dart';
@@ -402,6 +403,8 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
           _connectionSummary(
             servers.firstWhere((server) => server.profile.id == selectedFilter),
           ),
+        if (selectedFilter != null)
+          OpencodeUpdateBanner(serverId: selectedFilter),
         if (servers.isNotEmpty)
           SizedBox(
             height: 48,
@@ -805,6 +808,7 @@ class _GlobalLanesScreenState extends ConsumerState<GlobalLanesScreen> {
             ),
           ),
           if (showSummary) _connectionSummary(server),
+          if (showSummary) OpencodeUpdateBanner(serverId: server.profile.id),
           if (entries.isNotEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),

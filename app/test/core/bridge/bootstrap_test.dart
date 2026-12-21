@@ -51,6 +51,9 @@ void main() {
       if (command == RcBridgeBootstrap.pythonCommand) {
         return execOutput('Python 3.9.0');
       }
+      if (command == RcBridgeBootstrap.launchAgentCheckCommand) {
+        return execOutput('');
+      }
       if (command == RcBridgeBootstrap.healthCommand) {
         return execOutput(
           old
@@ -136,6 +139,9 @@ void main() {
       final executor = FakeExecutor((command) {
         if (command == RcBridgeBootstrap.pythonCommand) {
           return execOutput('Python 3.9.0');
+        }
+        if (command == RcBridgeBootstrap.launchAgentCheckCommand) {
+          return execOutput('');
         }
         if (command == RcBridgeBootstrap.healthCommand) {
           return execOutput(healthy);
@@ -780,14 +786,17 @@ void main() {
   test('detached startup preserves stdin without putting it in argv', () async {
     final temp = await Directory('test/core/bridge').createTemp('start-');
     try {
-      final binary = File('${temp.path}/python3');
       final uname = File('${temp.path}/uname');
       await uname.writeAsString('#!/bin/sh\nprintf \'Linux\\n\'\n');
       expect((await Process.run('chmod', ['700', uname.path])).exitCode, 0);
-      await binary.writeAsString(
-        '#!/bin/sh\nIFS= read -r rc_value || exit 1\nprintf "%s" "\$rc_value" > "\$RC_CAPTURE_PATH"\n',
+      final script = File(
+        '${temp.path}/.local/share/remote-cli/bridge/rc_bridge.py',
       );
-      expect((await Process.run('chmod', ['700', binary.path])).exitCode, 0);
+      await script.parent.create(recursive: true);
+      await script.writeAsString(r'''
+import os, pathlib, sys
+pathlib.Path(os.environ['RC_CAPTURE_PATH']).write_bytes(sys.stdin.buffer.readline())
+''');
       final extracted = await Process.run('/bin/sh', [
         '-c',
         'set -- ${RcBridgeBootstrap.startCommand}; printf \'%s\' "\$3"',
@@ -798,6 +807,7 @@ void main() {
         '/bin/sh',
         ['-c', extracted.stdout as String],
         environment: {
+          'HOME': temp.absolute.path,
           'PATH': '${temp.absolute.path}:${Platform.environment['PATH']}',
           'RC_CAPTURE_PATH': capture.absolute.path,
         },
@@ -807,12 +817,12 @@ void main() {
       expect(await process.exitCode, 0);
       for (
         var attempt = 0;
-        attempt < 100 && !await capture.exists();
+        attempt < 200 && !await capture.exists();
         attempt++
       ) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
-      expect(await capture.readAsString(), input);
+      expect(await capture.readAsString(), '$input\n');
       expect(await utf8.decoder.bind(process.stdout).join(), isEmpty);
       expect(await utf8.decoder.bind(process.stderr).join(), isEmpty);
     } finally {
@@ -823,7 +833,11 @@ void main() {
   test('Linux start command uses a shell-agnostic Python launcher', () {
     final command = RcBridgeBootstrap.startCommand;
     expect(command, isNot(contains('<&3')));
-    expect(command, contains('python3 -c'));
+    expect(command, contains(r'"$rc_python" -c'));
+    expect(command, isNot(contains('python3 -c')));
+    expect(command, contains('/opt/homebrew/bin/python3.12'));
+    expect(command, contains('/opt/homebrew/bin/python3.11'));
+    expect(command, contains('import select, sqlite3, ssl, zoneinfo, socket'));
     expect(command, contains('subprocess.Popen'));
     expect(command, contains('start_new_session=True'));
     expect(command, isNot(contains('nohup python3')));
@@ -836,17 +850,15 @@ void main() {
       try {
         final uname = File('${temp.path}/uname');
         await uname.writeAsString('#!/bin/sh\nprintf \'Linux\\n\'\n');
-        final binary = File('${temp.path}/python3');
-        await binary.writeAsString(
-          '#!/bin/sh\nIFS= read -r rc_value || exit 1\n'
-          'printf "%s" "\$rc_value" > "\$RC_CAPTURE_PATH"\n',
+        expect((await Process.run('chmod', ['700', uname.path])).exitCode, 0);
+        final script = File(
+          '${temp.path}/.local/share/remote-cli/bridge/rc_bridge.py',
         );
-        for (final executable in [uname, binary]) {
-          expect(
-            (await Process.run('chmod', ['700', executable.path])).exitCode,
-            0,
-          );
-        }
+        await script.parent.create(recursive: true);
+        await script.writeAsString(r'''
+import os, pathlib, sys
+pathlib.Path(os.environ['RC_CAPTURE_PATH']).write_bytes(sys.stdin.buffer.readline())
+''');
         final extracted = await Process.run('/bin/sh', [
           '-c',
           'set -- ${RcBridgeBootstrap.startCommand}; printf \'%s\' "\$3"',
@@ -861,6 +873,7 @@ void main() {
             shell,
             ['-c', extracted.stdout as String],
             environment: {
+              'HOME': temp.absolute.path,
               'PATH': '${temp.absolute.path}:${Platform.environment['PATH']}',
               'RC_CAPTURE_PATH': capture.absolute.path,
             },
@@ -870,12 +883,12 @@ void main() {
           expect(await process.exitCode, 0, reason: shell);
           for (
             var attempt = 0;
-            attempt < 100 && !await capture.exists();
+            attempt < 200 && !await capture.exists();
             attempt++
           ) {
             await Future<void>.delayed(const Duration(milliseconds: 10));
           }
-          expect(await capture.readAsString(), input, reason: shell);
+          expect(await capture.readAsString(), '$input\n', reason: shell);
         }
       } finally {
         await temp.delete(recursive: true);
@@ -1213,11 +1226,27 @@ print(json.dumps(config))
             jsonDecode(decoded.stdout as String) as Map<String, dynamic>;
         expect(config['KeepAlive'], {'SuccessfulExit': false});
         expect(config['LimitLoadToSessionType'], 'Aqua');
-        expect((config['ProgramArguments'] as List)[3], script.path);
-        expect(config['EnvironmentVariables'], {
-          'HOME': home,
-          'PATH': '$home:${Platform.environment['PATH']}',
-        });
+        final programArguments = (config['ProgramArguments'] as List)
+            .cast<String>();
+        expect(programArguments[3], script.path);
+        expect(programArguments[0], isNot('/usr/bin/python3'));
+        expect(
+          programArguments[0],
+          isNot(contains('/Applications/Xcode.app/')),
+        );
+        if (File('/opt/homebrew/bin/python3.11').existsSync() &&
+            !File('/opt/homebrew/bin/python3.12').existsSync()) {
+          expect(programArguments[0], '/opt/homebrew/bin/python3.11');
+        }
+        final environment = (config['EnvironmentVariables'] as Map)
+            .cast<String, String>();
+        expect(environment['HOME'], home);
+        final pythonDir = programArguments[0].substring(
+          0,
+          programArguments[0].lastIndexOf('/'),
+        );
+        expect(environment['PATH']!.split(':').first, pythonDir);
+        expect(environment['PATH'], contains(home));
         final calls = (await File(
           '$home/calls',
         ).readAsLines()).map((line) => jsonDecode(line) as List).toList();
@@ -1247,6 +1276,107 @@ print(json.dumps(config))
         await temp.delete(recursive: true);
       }
     }
+  });
+
+  test(
+    'selects validated Homebrew Python instead of Xcode /usr/bin/python3',
+    () async {
+      final result = await Process.run('/bin/sh', [
+        '-c',
+        RcBridgeBootstrap.pythonCommand,
+      ]);
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+      final lines = LineSplitter.split(result.stdout as String).toList();
+      expect(lines.first, startsWith('/'));
+      expect(lines.first, isNot('/usr/bin/python3'));
+      expect(lines.first, isNot(contains('/Applications/Xcode.app/')));
+      if (File('/opt/homebrew/bin/python3.11').existsSync() &&
+          !File('/opt/homebrew/bin/python3.12').existsSync()) {
+        expect(lines.first, '/opt/homebrew/bin/python3.11');
+      }
+      expect(result.stdout as String, contains(RegExp(r'Python 3\.\d+')));
+    },
+  );
+
+  test(
+    'Darwin restarts a healthy bridge whose plist uses Xcode Python',
+    () async {
+      final exec = FakeExecutor((command) {
+        if (command == RcBridgeBootstrap.pythonCommand) {
+          return execOutput('/opt/homebrew/bin/python3.11\nPython 3.11.9');
+        }
+        if (command == RcBridgeBootstrap.launchAgentCheckCommand) {
+          return execOutput('stale', exitCode: 1);
+        }
+        if (command == RcBridgeBootstrap.uploadCommand) {
+          return execOutput('unchanged $sha');
+        }
+        if (command == RcBridgeBootstrap.platformCommand) {
+          return execOutput('Darwin');
+        }
+        if (command == RcBridgeBootstrap.healthCommand) {
+          return execOutput(
+            healthy.replaceFirst(
+              '"pid":42',
+              '"pid":42,"session":"Aqua","keychain":true',
+            ),
+          );
+        }
+        return execOutput('');
+      });
+      await RcBridgeBootstrap(
+        exec,
+        secureStore: MemorySecrets(),
+        serverId: 'xcode-python',
+        loadScript: () async => 'script',
+      ).ensureServer();
+      expect(
+        exec.commands,
+        containsAllInOrder([
+          RcBridgeBootstrap.launchAgentCheckCommand,
+          RcBridgeBootstrap.checkListenerCommand,
+          RcBridgeBootstrap.stopListenerCommand,
+          RcBridgeBootstrap.startCommand,
+        ]),
+      );
+    },
+  );
+
+  test('Darwin keeps a valid Homebrew plist without restarting', () async {
+    final exec = FakeExecutor((command) {
+      if (command == RcBridgeBootstrap.pythonCommand) {
+        return execOutput('/opt/homebrew/bin/python3.11\nPython 3.11.9');
+      }
+      if (command == RcBridgeBootstrap.launchAgentCheckCommand) {
+        return execOutput('');
+      }
+      if (command == RcBridgeBootstrap.uploadCommand) {
+        return execOutput('unchanged $sha');
+      }
+      if (command == RcBridgeBootstrap.platformCommand) {
+        return execOutput('Darwin');
+      }
+      if (command == RcBridgeBootstrap.healthCommand) {
+        return execOutput(
+          healthy.replaceFirst(
+            '"pid":42',
+            '"pid":42,"session":"Aqua","keychain":true',
+          ),
+        );
+      }
+      return execOutput('');
+    });
+    await RcBridgeBootstrap(
+      exec,
+      secureStore: MemorySecrets(),
+      serverId: 'homebrew-python',
+      loadScript: () async => 'script',
+    ).ensureServer();
+    expect(
+      exec.commands,
+      isNot(contains(RcBridgeBootstrap.stopListenerCommand)),
+    );
+    expect(exec.commands, isNot(contains(RcBridgeBootstrap.startCommand)));
   });
 
   test('opens port 4097 and checks health through the tunnel', () async {

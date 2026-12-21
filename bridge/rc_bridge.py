@@ -38,7 +38,7 @@ import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 from urllib.error import HTTPError, URLError
 
 try:
@@ -6525,6 +6525,96 @@ def find_cli(name, locations):
     return None
 
 
+_OPENCODE_VERSION = r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?"
+_OPENCODE_VERSION_OUTPUT = re.compile(r"(?<![0-9A-Za-z])" + _OPENCODE_VERSION + r"(?![0-9A-Za-z])")
+
+
+def opencode_version_key(value):
+    match = re.fullmatch(_OPENCODE_VERSION, value.strip()) if isinstance(value, str) else None
+    if match is None:
+        return None
+    prerelease = tuple(int(part) if part.isascii() and part.isdigit() else part
+                       for part in match[4].split(".")) if match[4] else ()
+    return (*map(int, match.groups()[:3]), prerelease)
+
+
+class _NoOpencodeRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class OpencodeVersionCache:
+    def __init__(self, home, clock=time.monotonic):
+        self.home = home
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.next_check = float("-inf")
+        self.report = {"installed": None, "running": None, "state": "unknown"}
+
+    def installed_version(self):
+        nvm = self.home / ".nvm/versions/node"
+        def node_version(path):
+            match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", path.parent.parent.name)
+            return tuple(map(int, match.groups())) if match else ()
+
+        try:
+            binary = find_cli("opencode", [self.home / ".opencode/bin/opencode",
+                              *sorted(nvm.glob("v*/bin/opencode"), key=node_version, reverse=True),
+                              Path("/opt/homebrew/bin/opencode"), Path("/usr/local/bin/opencode"),
+                              self.home / ".local/bin/opencode", self.home / ".bun/bin/opencode"])
+            if binary:
+                result = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                                        env=cli_environment(os.environ, binary), timeout=2)
+                match = _OPENCODE_VERSION_OUTPUT.search(result.stdout) if result.returncode == 0 else None
+                if match:
+                    version = match[0]
+                    return version[1:] if version.startswith("v") else version
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    def running_version(self, base):
+        if not base or urlsplit(base).scheme not in ("http", "https"):
+            return None
+        opener = build_opener(ProxyHandler({}), _NoOpencodeRedirect())
+        for path in ("/global/health", "/api/info"):
+            try:
+                request = Request(base + path)
+                if path == "/api/info":
+                    password = os.environ.get("OPENCODE_SERVER_PASSWORD")
+                    if not password:
+                        try:
+                            password = (self.home / ".local/state/remote-cli/opencode.password").read_text().rstrip("\n")
+                        except (OSError, UnicodeError):
+                            pass
+                    if password:
+                        token = base64.b64encode(("opencode:" + password).encode()).decode("ascii")
+                        request.add_header("Authorization", "Basic " + token)
+                with opener.open(request, timeout=1) as response:
+                    data = json.loads(response.read(65536))
+                if isinstance(data, dict) and (path == "/api/info" or data.get("healthy") is True):
+                    version = data.get("version")
+                    if opencode_version_key(version) is not None:
+                        return version
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def read(self, base):
+        if self.clock() >= self.next_check and self.lock.acquire(blocking=False):
+            try:
+                if self.clock() >= self.next_check:
+                    self.next_check = self.clock() + 300
+                    installed = self.installed_version()
+                    running = self.running_version(base)
+                    left, right = opencode_version_key(installed), opencode_version_key(running)
+                    state = "unknown" if left is None or right is None else "current" if left == right else "stale"
+                    self.report = {"installed": installed, "running": running, "state": state}
+            finally:
+                self.lock.release()
+        return dict(self.report)
+
+
 class EventBus:
     def __init__(self):
         self.lock = threading.Lock()
@@ -10321,8 +10411,7 @@ class LiveSessionWatcher:
         codex_root = Path(codex_home) if codex_home else home / ".codex"
         specs.append({"kind": "codex", "root": codex_root / "sessions", "depth": 3,
                       "match": self._codex_match, "backend": "codex", "account": None})
-        data = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local" / "share"))
-        specs.append({"kind": "opencode", "root": data / "opencode" / "storage" / "session", "depth": 2,
+        specs.append({"kind": "opencode", "root": self.bridge._opencode_storage() / "session", "depth": 2,
                       "match": self._opencode_match, "backend": "opencode", "account": None})
         agy_brain = home / ".gemini" / "antigravity-cli" / "brain"
         if agy_brain.is_dir():
@@ -11351,6 +11440,11 @@ class Bridge:
                 "SELECT id,force_closed_at FROM session_flags WHERE archived=1 AND force_closed_at IS NOT NULL")}
         self.legacy_projects = projects is not None
         self.home = Path(home or Path.home())
+        # An explicit HOME is an isolated profile. Only the default daemon
+        # profile inherits ambient XDG; bind the choice for this bridge lifetime.
+        self.data_home = (Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local/share"))
+                          if home is None else self.home / ".local/share")
+        self.opencode_versions = OpencodeVersionCache(self.home)
         self.attach_policy = load_attach_policy(self.home, self.log)
         self.account_registry = AccountRegistry(self.state, self.home)
         self.login_session = login_session_info(self.home)
@@ -14748,8 +14842,7 @@ class Bridge:
 
     def _opencode_session_exists(self, sid):
         try:
-            data = Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local" / "share"))
-            root = data / "opencode" / "storage" / "session"
+            root = self._opencode_storage() / "session"
             if not root.is_dir():
                 return False
             for project in root.iterdir():
@@ -15147,8 +15240,27 @@ class Bridge:
         """Runtime ownership excludes the root, not the sessions it launches."""
         roots = set(registry) & set(excluded)
         descendants = excluded_processes(processes, roots) - roots
+        owned_descendants = set()
+        for pid in descendants:
+            row = processes.get(pid, {})
+            native = row.get("nativeId")
+            if not native:
+                continue
+            ancestor, seen = row.get("ppid"), {pid}
+            while ancestor and ancestor not in seen:
+                seen.add(ancestor)
+                parent = processes.get(ancestor, {})
+                if ancestor in roots:
+                    owner = parent.get("nativeId") or str(registry[ancestor]).split(":")[-1]
+                    backend = parent.get("backend") or self.automation_backend(registry[ancestor])
+                    if row.get("backend") == backend and native.split(":")[-1] == owner.split(":")[-1]:
+                        # An inherited same-session CLI below the owned pipe is
+                        # still ours; a distinct child session remains visible.
+                        owned_descendants.add(pid)
+                    break
+                ancestor = parent.get("ppid")
         helpers = {process.pid for process in getattr(self, "helper_processes", ())}
-        return (set(excluded) - descendants) | excluded_processes(processes, helpers)
+        return (set(excluded) - descendants) | owned_descendants | excluded_processes(processes, helpers)
 
     def _process_signals(self, processes, excluded, indexes, registry, links, target=None,
                          environments=None, background=()):
@@ -15859,6 +15971,11 @@ class Bridge:
         agy_pending = agy_discovery is None or self.backend_probes.pending("profile", None)
         agy_auth = self.backend_probes.read("auth", agy_signature, deadline, consume=check_auth) or {}
         codex = self.codex_probes.read(check_auth, self.codex_binary, deadline) if include_codex else None
+        try:
+            opencode_base = self.opencode_base()
+        except ValueError:
+            opencode_base = None
+        opencode = self.opencode_versions.read(opencode_base)
         with self.lock:
             self.check_open()
             self.binary = profile.get("binary", self.binary)
@@ -15902,6 +16019,7 @@ class Bridge:
             result = {"version": VERSION, "pid": os.getpid(), "backends": [backend, agy],
                       "scriptSha256": SCRIPT_SHA256,
                       "managedBridge": MANAGED_BRIDGE,
+                      "opencode": opencode,
                       "opencodePermissionAutomation": hasattr(self, "opencode_permissions"),
                       "automationRules": True,
                       "displaySessionTree": True,
@@ -17298,7 +17416,7 @@ class Bridge:
         return session, path
 
     def _opencode_storage(self):
-        base = Path(os.environ.get("XDG_DATA_HOME") or (self.home / ".local" / "share"))
+        base = getattr(self, "data_home", self.home / ".local/share")
         return base / "opencode" / "storage"
 
     def _opencode_session_path(self, sid):
@@ -18442,6 +18560,31 @@ class Bridge:
                 if stored:
                     return json.loads(stored[0]), True
             if not allow_missing:
+                raise
+            # Missing metadata/transcripts are valid for an archived/observed
+            # session, a member of a recorded tree, or an explicitly scoped ID
+            # whose backend shape identifies it. A bare unknown ID stays a 404.
+            scoped = self.session_id(sid)
+            key = self.relation_key(backend, sid)
+            with self.lock:
+                stored = self.db.execute(
+                    "SELECT 1 FROM session_flags WHERE id=? LIMIT 1", (scoped,)).fetchone()
+            with self.session_links.lock, self.session_links.connect() as db:
+                tracked = stored or db.execute(
+                    "SELECT 1 FROM nodes WHERE id=? UNION ALL "
+                    "SELECT 1 FROM edges WHERE opened=? OR opener=? LIMIT 1",
+                    (key, key, key)).fetchone()
+            shaped = False
+            if backend == "codex":
+                shaped = bool(re.fullmatch(r"cdx:" + UUID_PATTERN, sid))
+            elif backend == "antigravity":
+                shaped = bool(re.fullmatch(r"agy:" + UUID_PATTERN, sid))
+            elif backend == "opencode":
+                shaped = bool(re.fullmatch(r"ses_[\w-]+", sid))
+            elif ":" in sid:
+                account = sid.split(":", 1)[0]
+                shaped = account in self.accounts
+            if not (tracked or shaped):
                 raise
             return {"id": sid, "backend": backend, "title": "", "directory": "",
                     "createdAt": now(), "updatedAt": now()}, True
