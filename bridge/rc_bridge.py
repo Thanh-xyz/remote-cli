@@ -19641,56 +19641,89 @@ class Bridge:
                 raise ApiError(503, "interrupt_failed", "Chưa xác nhận được tiến trình CLI đã dừng.")
         return {"ok": True}
 
-    def open_in_terminal(self, sid):
-        with self.lock:
-            self.check_open()
-            session = self.session(sid)
-            backend = session.get("backend")
-            if backend not in ("antigravity", "claude"):
-                raise ApiError(400, "unsupported_capability", "CLI này chưa hỗ trợ mở trên terminal PC.")
-            runtime = self.runtimes.get(sid)
-            if runtime is not None and runtime.status == "busy":
-                raise ApiError(409, "session_busy", "Phiên đang chạy; hãy đợi rảnh hoặc bấm Dừng rồi mở trên terminal PC.")
-        if self.terminal_queue.find(session) is not None:
-            return {"ok": True, "alreadyOpen": True, "message": "Phiên này đã đang mở trên terminal PC."}
-        if runtime is not None:
-            try:
-                runtime.stop(interrupt=False)
-            except OSError:
-                pass
+    def open_in_terminal(self, sid, body=None):
+        payload = body if isinstance(body, dict) else {}
+        requested_backend = payload.get("backend")
+        is_opencode = (
+            requested_backend == "opencode"
+            or sid.startswith("opencode:")
+            or sid.startswith("ses_")
+        )
+        session = None
+        runtime = None
+        if is_opencode:
             with self.lock:
-                if self.runtimes.get(sid) is runtime:
-                    self.runtimes.pop(sid, None)
-        directory = session.get("directory") or str(self.home)
-        if not Path(directory).is_dir():
-            directory = str(self.home)
-        rcc_path = shutil.which("rcc")
-        if not rcc_path:
-            cand = self.home / ".local" / "bin" / "rcc"
-            if cand.is_file() and os.access(cand, os.X_OK):
-                rcc_path = str(cand)
-        if rcc_path:
-            rcc_cmd = [rcc_path]
+                self.check_open()
+            backend = "opencode"
+            opencode_sid = sid.split(":", 1)[1] if sid.startswith("opencode:") else sid
+            if not opencode_sid or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", opencode_sid):
+                raise ApiError(400, "invalid_session_id", "Mã phiên OpenCode không hợp lệ.")
+            directory = payload.get("directory") or str(self.home)
+            if not isinstance(directory, str) or not Path(directory).is_dir():
+                directory = str(self.home)
+            opencode_bin = shutil.which("opencode")
+            if not opencode_bin:
+                for cand in (
+                    self.home / ".opencode" / "bin" / "opencode",
+                    self.home / ".local" / "bin" / "opencode",
+                    Path("/usr/local/bin/opencode"),
+                ):
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        opencode_bin = str(cand)
+                        break
+            if not opencode_bin:
+                raise ApiError(503, "opencode_missing", "Không tìm thấy opencode trên PC.")
+            launch_cmd = [opencode_bin, "--session", opencode_sid]
         else:
-            rcc_py = self.home / ".local" / "share" / "remote-cli" / "rcc" / "rcc.py"
-            if not rcc_py.is_file():
-                raise ApiError(503, "rcc_missing", "Chưa cài rcc trên PC để mở phiên terminal.")
-            rcc_cmd = [sys.executable, str(rcc_py)]
-        if backend == "antigravity":
-            native = self.agy.conversation(sid)
-            rcc_cmd.append("agy")
-            if native and re.fullmatch(UUID_PATTERN, native):
-                rcc_cmd += ["--resume", native]
-        else:
-            native = session.get("nativeId") or (sid.split(":", 1)[1] if ":" in sid else sid)
-            rcc_cmd.append("claude")
-            if native and re.fullmatch(UUID_PATTERN, native):
-                rcc_cmd += ["--resume", native]
+            with self.lock:
+                self.check_open()
+                session = self.session(sid)
+                backend = session.get("backend")
+                if backend not in ("antigravity", "claude"):
+                    raise ApiError(400, "unsupported_capability", "CLI này chưa hỗ trợ mở trên terminal PC.")
+                runtime = self.runtimes.get(sid)
+                if runtime is not None and runtime.status == "busy":
+                    raise ApiError(409, "session_busy", "Phiên đang chạy; hãy đợi rảnh hoặc bấm Dừng rồi mở trên terminal PC.")
+            if self.terminal_queue.find(session) is not None:
+                return {"ok": True, "alreadyOpen": True, "message": "Phiên này đã đang mở trên terminal PC."}
+            if runtime is not None:
+                try:
+                    runtime.stop(interrupt=False)
+                except OSError:
+                    pass
+                with self.lock:
+                    if self.runtimes.get(sid) is runtime:
+                        self.runtimes.pop(sid, None)
+            directory = session.get("directory") or str(self.home)
+            if not Path(directory).is_dir():
+                directory = str(self.home)
+            rcc_path = shutil.which("rcc")
+            if not rcc_path:
+                cand = self.home / ".local" / "bin" / "rcc"
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    rcc_path = str(cand)
+            if rcc_path:
+                launch_cmd = [rcc_path]
+            else:
+                rcc_py = self.home / ".local" / "share" / "remote-cli" / "rcc" / "rcc.py"
+                if not rcc_py.is_file():
+                    raise ApiError(503, "rcc_missing", "Chưa cài rcc trên PC để mở phiên terminal.")
+                launch_cmd = [sys.executable, str(rcc_py)]
+            if backend == "antigravity":
+                native = self.agy.conversation(sid)
+                launch_cmd.append("agy")
+                if native and re.fullmatch(UUID_PATTERN, native):
+                    launch_cmd += ["--resume", native]
+            else:
+                native = session.get("nativeId") or (sid.split(":", 1)[1] if ":" in sid else sid)
+                launch_cmd.append("claude")
+                if native and re.fullmatch(UUID_PATTERN, native):
+                    launch_cmd += ["--resume", native]
         env = dict(os.environ)
         env.pop("SSH_CONNECTION", None)
         env.pop("SSH_CLIENT", None)
         env.pop("SSH_TTY", None)
-        if backend == "claude":
+        if backend == "claude" and session is not None:
             aid = self.account_for(session)
             config_dir = (self.accounts.get(aid) or {}).get("configDir")
             if config_dir:
@@ -19710,13 +19743,13 @@ class Bridge:
         if not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
             raise ApiError(503, "terminal_unavailable", "PC chưa mở màn hình desktop nên chưa mở được cửa sổ terminal.")
         term_candidates = [
-            ("gnome-terminal", lambda b: [b, f"--working-directory={directory}", "--", *rcc_cmd]),
-            ("kgx", lambda b: [b, "--working-directory", directory, "--", *rcc_cmd]),
-            ("kitty", lambda b: [b, "--directory", directory, *rcc_cmd]),
-            ("alacritty", lambda b: [b, "--working-directory", directory, "-e", *rcc_cmd]),
-            ("konsole", lambda b: [b, "--workdir", directory, "-e", *rcc_cmd]),
-            ("xfce4-terminal", lambda b: [b, "--working-directory", directory, "-e", " ".join(shlex.quote(x) for x in rcc_cmd)]),
-            ("x-terminal-emulator", lambda b: [b, "-e", *rcc_cmd]),
+            ("gnome-terminal", lambda b: [b, f"--working-directory={directory}", "--", *launch_cmd]),
+            ("kgx", lambda b: [b, "--working-directory", directory, "--", *launch_cmd]),
+            ("kitty", lambda b: [b, "--directory", directory, *launch_cmd]),
+            ("alacritty", lambda b: [b, "--working-directory", directory, "-e", *launch_cmd]),
+            ("konsole", lambda b: [b, "--workdir", directory, "-e", *launch_cmd]),
+            ("xfce4-terminal", lambda b: [b, "--working-directory", directory, "-e", " ".join(shlex.quote(x) for x in launch_cmd)]),
+            ("x-terminal-emulator", lambda b: [b, "-e", *launch_cmd]),
         ]
         launched = None
         for name, build in term_candidates:
@@ -22176,7 +22209,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/sessions/:id/messages", "/sessions/:id/resume-at", "/sessions/:id/queue",
                   "/sessions/:id/automation",
                   "/sessions/:id/queue/:id", "/sessions/:id/prompt", "/sessions/:id/compact",
-                  "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/recover",
+                  "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/open-terminal", "/sessions/:id/recover",
                   "/sessions/:id/view", "/sessions/:id/attach", "/sessions/:id/detach")
         for route in routes:
             template = route.strip("/").split("/")
@@ -22513,7 +22546,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "interrupt":
                     self.respond(200, bridge.interrupt(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "open-terminal":
-                    self.respond(200, bridge.open_in_terminal(path[1]))
+                    body = self.body() if self.headers.get("Content-Length", "0") != "0" else {}
+                    self.respond(200, bridge.open_in_terminal(path[1], body=body))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "recover":
                     self.respond(200, bridge.recover(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "queue":

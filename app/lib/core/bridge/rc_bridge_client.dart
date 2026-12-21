@@ -827,9 +827,21 @@ class RcBridgeClient {
     await request('POST', '${_sessionPath(sessionId)}/interrupt');
   }
 
-  Future<String> openInTerminal(String sessionId) async {
+  Future<String> openInTerminal(
+    String sessionId, {
+    String? backend,
+    String? directory,
+  }) async {
+    final payload = <String, dynamic>{
+      if (backend != null && backend.isNotEmpty) 'backend': backend,
+      if (directory != null && directory.isNotEmpty) 'directory': directory,
+    };
     final body = bridgeObject(
-      await request('POST', '${_sessionPath(sessionId)}/open-terminal'),
+      await request(
+        'POST',
+        '${_sessionPath(sessionId)}/open-terminal',
+        body: payload.isEmpty ? null : payload,
+      ),
     );
     return (body['message'] as String?) ?? 'Đã mở phiên trên terminal PC.';
   }
