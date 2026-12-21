@@ -1053,7 +1053,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final canOpenTerminal =
         bridgeClient != null &&
         (lane.backend == AgentBackendId.antigravity ||
-            lane.backend == AgentBackendId.claude);
+            lane.backend == AgentBackendId.claude ||
+            lane.backend == AgentBackendId.opencode);
     final action = await showCupertinoModalPopup<String>(
       context: context,
       builder: (context) => CupertinoActionSheet(
@@ -1145,7 +1146,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
         ? lane.id.substring(prefix.length)
         : lane.id;
     try {
-      final message = await bridge.openInTerminal(localId);
+      final message = await bridge.openInTerminal(
+        localId,
+        backend: lane.backend.name,
+        directory: lane.directory,
+      );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(message)),
