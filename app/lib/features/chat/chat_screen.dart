@@ -1163,16 +1163,22 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(message)),
       );
-      unawaited(
-        Future<void>.delayed(const Duration(milliseconds: 1500), () async {
+      unawaited(() async {
+        for (final delayMs in const [1500, 2000, 2500]) {
+          await Future<void>.delayed(Duration(milliseconds: delayMs));
           if (!mounted) return;
           await _controller.refresh(silent: true);
           if (!mounted) return;
           await ref
               .read(terminalQueueControllerProvider(_queueKey).notifier)
-              .refresh();
-        }),
-      );
+              .refresh(silent: true);
+          if (!mounted) return;
+          if (ref.read(terminalQueueControllerProvider(_queueKey)).injectable ==
+              true) {
+            break;
+          }
+        }
+      }());
     } on RcBridgeException catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -3068,6 +3074,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     return SessionPolling(
       interval: queueItems.any((item) => item.state.pending)
           ? const Duration(seconds: 1)
+          : (state.liveOnTerminal && queueState.injectable != true)
+          ? const Duration(seconds: 3)
           : const Duration(seconds: 30),
       enabled: queuePolling,
       onPoll: () async {

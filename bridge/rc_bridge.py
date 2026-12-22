@@ -7405,7 +7405,7 @@ class AntigravityAdapter:
         return (match.group(1) if match else content).strip()
 
     def _stored_user_ids(self, sid):
-        """Return [(normalized_text, message_id)] of user prompts stored by the bridge."""
+        """Return [(normalized_text, message_id, created_ts)] of user prompts stored by the bridge."""
         try:
             with self.bridge.lock:
                 self.bridge.check_open()
@@ -7427,12 +7427,79 @@ class AntigravityAdapter:
             text = " ".join(
                 str(p.get("text", "")).strip()
                 for p in parts
+                if isinstance(p, dict)
+                and p.get("type") == "text"
+                and not str(p.get("text", "")).lstrip().startswith("📎 Ảnh đính kèm:")
+            ).strip()
+            norm = " ".join(text.split())
+            created_ts = timestamp_seconds(msg.get("createdAt"))
+            if norm and isinstance(mid, str) and mid:
+                result.append((norm, mid, created_ts))
+        return result
+
+    def _stored_assistant_ids(self, sid):
+        """Return (by_step, by_text) for assistant messages stored by the bridge.
+
+        by_step maps step_index string (from ':step-<N>' ACP wire IDs) to message_id.
+        by_text is [(normalized_text, message_id, created_ts)] for non-step fallback.
+        """
+        try:
+            with self.bridge.lock:
+                self.bridge.check_open()
+                rows = self.bridge.db.execute(
+                    "SELECT id, value FROM messages WHERE session=? ORDER BY rowid",
+                    (sid,),
+                ).fetchall()
+        except Exception:
+            return {}, []
+        by_step = {}
+        by_text = []
+        for mid, raw in rows:
+            if not isinstance(mid, str) or not mid:
+                continue
+            try:
+                msg = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            step_match = re.search(r":step-(\d+)$", mid)
+            if step_match:
+                by_step[step_match.group(1)] = mid
+                continue
+            parts = msg.get("parts") or []
+            text = " ".join(
+                str(p.get("text", "")).strip()
+                for p in parts
                 if isinstance(p, dict) and p.get("type") == "text"
             ).strip()
             norm = " ".join(text.split())
-            if norm and isinstance(mid, str) and mid:
-                result.append((norm, mid))
-        return result
+            created_ts = timestamp_seconds(msg.get("createdAt"))
+            if norm:
+                by_text.append((norm, mid, created_ts))
+        return by_step, by_text
+
+    @staticmethod
+    def _pick_stored_id(stored_rows, used_indices, norm, entry_ts):
+        """Match a stored bridge message by normalized text, preferring closest timestamp."""
+        best_idx = None
+        best_delta = None
+        for s_idx, (s_norm, _s_id, s_ts) in enumerate(stored_rows):
+            if s_idx in used_indices or s_norm != norm:
+                continue
+            if entry_ts and s_ts:
+                delta = abs(entry_ts - s_ts)
+                if delta > 180:
+                    continue
+                if best_delta is None or delta < best_delta:
+                    best_delta = delta
+                    best_idx = s_idx
+            elif best_idx is None:
+                best_idx = s_idx
+        if best_idx is not None:
+            used_indices.add(best_idx)
+            return stored_rows[best_idx][1]
+        return None
 
     def transcript_messages(self, session):
         native = self.conversation(session["id"])
@@ -7448,6 +7515,8 @@ class AntigravityAdapter:
             return []
         stored_users = self._stored_user_ids(session["id"])
         used_stored = set()
+        stored_by_step, stored_assistants = self._stored_assistant_ids(session["id"])
+        used_assistants = set()
         rows = []
         for idx, raw in enumerate(lines):
             if not raw.strip():
@@ -7461,17 +7530,17 @@ class AntigravityAdapter:
             kind = entry.get("type")
             source = entry.get("source")
             created = entry.get("created_at") if isinstance(entry.get("created_at"), str) else now()
-            mid = "agy:%s:%s:%d" % (native[:8], entry.get("step_index", idx), idx)
+            entry_ts = timestamp_seconds(created)
+            step_index = entry.get("step_index")
+            mid = "agy:%s:%s:%d" % (native[:8], step_index if step_index is not None else idx, idx)
             if kind == "USER_INPUT" and source == "USER_EXPLICIT":
                 text = self._extract_user_request(entry.get("content"))
                 if not text:
                     continue
                 norm = " ".join(text.split())
-                for s_idx, (s_norm, s_id) in enumerate(stored_users):
-                    if s_idx not in used_stored and s_norm == norm:
-                        mid = s_id
-                        used_stored.add(s_idx)
-                        break
+                matched_id = self._pick_stored_id(stored_users, used_stored, norm, entry_ts)
+                if matched_id:
+                    mid = matched_id
                 rows.append({
                     "id": mid,
                     "role": "user",
@@ -7479,6 +7548,15 @@ class AntigravityAdapter:
                     "parts": [{"id": mid + ":0", "type": "text", "text": text}],
                 })
             elif kind == "PLANNER_RESPONSE" and source == "MODEL":
+                if step_index is not None and str(step_index) in stored_by_step:
+                    mid = stored_by_step[str(step_index)]
+                else:
+                    content_str = entry.get("content") if isinstance(entry.get("content"), str) else ""
+                    norm = " ".join(content_str.split())
+                    if norm:
+                        matched_id = self._pick_stored_id(stored_assistants, used_assistants, norm, entry_ts)
+                        if matched_id:
+                            mid = matched_id
                 parts = []
                 thinking = entry.get("thinking")
                 if isinstance(thinking, str) and thinking.strip():
@@ -19447,6 +19525,33 @@ class Bridge:
         model = body.get("model")
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ApiError(400, "invalid_request", "Model không hợp lệ.")
+        if (not attachments and body.get("confirmActive") is not True and
+                text.strip() and re.fullmatch(r"[\w-]{1,80}", pid)):
+            with self.lock:
+                self.check_open()
+                session_for_queue = self.session(sid)
+            if session_for_queue.get("backend") in ("claude", "antigravity"):
+                terminal = self.terminal_queue.find(session_for_queue)
+                if terminal and terminal[1].get("injectable") is True:
+                    queue_model = (
+                        model.strip()
+                        if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", model.strip())
+                        else None
+                    )
+                    try:
+                        self.terminal_queue.add(
+                            session_for_queue["id"],
+                            {
+                                "id": pid,
+                                "text": text,
+                                "mode": "idle",
+                                **({"model": queue_model} if queue_model else {}),
+                            },
+                        )
+                        return {"id": pid, "accepted": True, "duplicate": False, "queued": True}
+                    except ApiError as err:
+                        if err.code != "terminal_unavailable":
+                            raise
         deadline = time.monotonic() + 8
         while True:
             with self.lock:
@@ -19827,6 +19932,10 @@ class Bridge:
                 runtime = self.runtimes.get(sid)
                 if runtime is not None and runtime.status == "busy":
                     raise ApiError(409, "session_busy", "Phiên đang chạy; hãy đợi rảnh hoặc bấm Dừng rồi mở trên terminal PC.")
+                if self.flag(session["id"]).get("archived"):
+                    self.set_archive(session["id"], False, time.time())
+                    self.apply_flags(session, restore=False)
+                    self.bus.emit("session.updated", session["id"], session, backend)
             if self.terminal_queue.find(session) is not None:
                 return {"ok": True, "alreadyOpen": True, "message": "Phiên này đã đang mở trên terminal PC."}
             if runtime is not None:

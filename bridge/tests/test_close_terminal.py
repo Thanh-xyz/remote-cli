@@ -107,6 +107,24 @@ class CloseTerminalTest(unittest.TestCase):
             bridge.close_in_terminal("ses_bad id", body={"backend": "opencode"})
         self.assertEqual(ctx.exception.status, 400)
 
+    def test_prompt_forwards_to_terminal_queue_when_rcc_injectable(self):
+        bridge = self._make_bridge()
+        session = {"id": "agy:11111111-2222-3333-4444-555555555555", "backend": "antigravity"}
+        bridge.session_id = lambda sid: sid
+        bridge.inspect_session = lambda sid, force=False: None
+        bridge.session = lambda sid: session
+        bridge.terminal_queue = mock.MagicMock()
+        bridge.terminal_queue.find.return_value = (Path("/tmp/1.sock"), {"ok": True, "injectable": True})
+        bridge.terminal_queue.add.return_value = {"id": "msg_1", "state": "queued"}
+
+        res = bridge.prompt(session["id"], {"id": "msg_1", "text": "hello pc"})
+        self.assertTrue(res["accepted"])
+        self.assertTrue(res["queued"])
+        bridge.terminal_queue.add.assert_called_once_with(
+            session["id"],
+            {"id": "msg_1", "text": "hello pc", "mode": "idle"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

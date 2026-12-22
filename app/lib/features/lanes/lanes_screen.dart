@@ -59,11 +59,21 @@ class LanesScreen extends ConsumerStatefulWidget {
 class _LanesScreenState extends ConsumerState<LanesScreen> {
   Timer? _clock;
   bool _refreshing = false;
+  Lane? _cachedSelected;
 
   @override
   void initState() {
     super.initState();
     _clock = Timer.periodic(const Duration(minutes: 1), (_) => setState(() {}));
+  }
+
+  @override
+  void didUpdateWidget(covariant LanesScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selectedSessionId != widget.selectedSessionId ||
+        oldWidget.serverId != widget.serverId) {
+      _cachedSelected = null;
+    }
   }
 
   @override
@@ -102,7 +112,20 @@ class _LanesScreenState extends ConsumerState<LanesScreen> {
     final profile = profiles
         ?.where((profile) => profile.id == widget.serverId)
         .firstOrNull;
-    final selected = state.lanes[widget.selectedSessionId];
+    final liveSelected =
+        state.lanes[widget.selectedSessionId] ??
+        ref
+            .watch(lanesControllerProvider(widget.serverId))
+            .lanes[widget.selectedSessionId];
+    if (liveSelected != null) {
+      _cachedSelected = liveSelected;
+    }
+    final selected =
+        liveSelected ??
+        (_cachedSelected?.key == widget.selectedSessionId ||
+                _cachedSelected?.id == widget.selectedSessionId
+            ? _cachedSelected
+            : null);
     final wide = MediaQuery.sizeOf(context).width >= 900;
     final chatOnly = !wide && widget.selectedSessionId != null;
     if (chatOnly && selected != null) {
