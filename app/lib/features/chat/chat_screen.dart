@@ -1466,8 +1466,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       block: item,
       timeLabel: timestamps.visibleLabel(item.parts.last.messageId),
       active:
-          (state.thinking ||
-              state.sessionState == AgentSessionState.running) &&
+          _isAgentRunning(state) &&
           transcript.activeBlockIndex == transcript.indices[item.id],
     ),
     ErrorTimelineItem() => Padding(
@@ -1477,9 +1476,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     SystemTimelineItem() => ProgressSystemLine(entry: item.entry),
     TurnFooter() => TurnFooterView(
       footer: item,
-      busy: state.active && identical(item, transcript.items.lastOrNull),
+      busy:
+          (state.active || _isAgentRunning(state)) &&
+          identical(item, transcript.items.lastOrNull),
       thinking:
-          state.thinking &&
+          _isAgentRunning(state) &&
           identical(item, transcript.items.lastOrNull) &&
           transcript.activeBlockIndex == null,
       timeLabel: timestamps.visibleLabel(item.messages.last.id),
@@ -1515,6 +1516,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       },
     ),
   };
+
+  bool _isAgentRunning(ChatState state) => state.sessionState != null
+      ? state.sessionState == AgentSessionState.running || state.thinking
+      : state.thinking || state.busy || widget.lane.countsAsRunning;
 
   @override
   Widget build(BuildContext context) {
@@ -1617,10 +1622,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final timeline = transcript.items;
     final timestamps = _timestampsFor(state);
     final pendingIndicator =
-        (state.thinking || state.sessionState == AgentSessionState.running) &&
-            timeline.lastOrNull is! TurnFooter
-        ? 1
-        : 0;
+        _isAgentRunning(state) && timeline.lastOrNull is! TurnFooter ? 1 : 0;
     final preferences = ref.watch(chatPreferencesProvider(_key));
     ref.listen(chatPreferencesProvider(_key), (before, next) {
       if (before?.draft == next.draft || _text.text == next.draft) return;

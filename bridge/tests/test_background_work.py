@@ -181,3 +181,16 @@ class BackgroundWorkTest(archive_tests.AutoArchiveTest):
         finally:
             if saved is not None:
                 self.bridge.process_live[parent] = saved
+
+    def test_completed_claude_subagents_are_excluded_immediately(self):
+        native = "11111111-1111-4111-8111-111111111199"
+        parent_file = self.project / f"{native}.jsonl"
+        parent_file.write_text(
+            json.dumps({"type": "user", "message": {"role": "user", "content":
+                "<task-notification><task-id>abc123</task-id><status>completed</status></task-notification>"}}) + "\n"
+            + json.dumps({"type": "user", "message": {"role": "user", "content": "agentId: def456"}}) + "\n",
+            encoding="utf-8",
+        )
+        done = rc.Bridge._claude_completed_subagents(parent_file)
+        self.assertIn("abc123", done)
+        self.assertIn("def456", done)

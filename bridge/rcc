@@ -32,6 +32,9 @@ MAX_REQUEST = 256 * 1024
 EXIT_CLI_NOT_FOUND = 65
 EXIT_ATTACH_FAILED = 66
 PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
+# Safe readline/Ink clear sequence: clears single- and multi-line drafts
+# (Ctrl-E/Ctrl-U/Backspace up, Ctrl-A/Ctrl-K down) and is a harmless no-op when empty.
+CLEAR_DRAFT = b"\x05\x15\x7f" * 4 + b"\x01\x0b" * 4
 # Keys that answer a permission or question card without touching the input box.
 CARD_KEYS = re.compile(rb"(?:\x1b\[[A-D]|\x1b|\r|\t| |[1-9])+\Z")
 # Subcommands and flags that never open the interactive screen.
@@ -258,6 +261,8 @@ def claude_status(value):
     status = value.get("status") if isinstance(value, dict) else None
     if isinstance(value, dict) and (value.get("waitingFor") or status == "waiting"):
         return "waiting"
+    if status == "shell":
+        return "idle"
     return status if status in ("idle", "busy") else "unknown"
 
 
@@ -639,25 +644,38 @@ class Wrapper:
     def user_typing(self):
         return self.stdin_open and bool(select.select([self.stdin], [], [], 0)[0])
 
-    def refusal(self):
+    def refusal(self, allow_draft=False):
         state, _ = self.state()
         if state != "idle":
             return "terminal_busy"
-        if self.draft.dirty or self.user_typing():
+        if self.user_typing() or self.draft.entered:
+            return "terminal_draft"
+        if not allow_draft and self.draft.dirty:
             return "terminal_draft"
         return None
 
-    def send(self, text):
+    def clear_input_draft(self):
+        """Clear any half-typed draft in the TUI input box before pasting."""
+        self.write_child(CLEAR_DRAFT)
+        self.settle(0.1)
+        self.draft.dirty, self.draft.entered, self.draft.entered_at = False, False, None
+
+    def send(self, text, clear_draft=True):
         text = sanitize(text)
         if not text.strip():
             return {"ok": False, "error": "empty"}
-        error = self.refusal()
+        error = self.refusal(allow_draft=clear_draft)
         if error:
             return {"ok": False, "error": error, "typed": False}
+        if clear_draft and self.draft.dirty:
+            self.clear_input_draft()
+            error = self.refusal(allow_draft=False) if self.alive else "closed"
+            if error:
+                return {"ok": False, "error": error, "typed": False}
         # Real keystrokes stay unread in the tty until this returns.
         self.write_child(PASTE_START + text.encode() + PASTE_END)
         self.settle(0.3)
-        error = self.refusal() if self.alive else "closed"
+        error = self.refusal(allow_draft=False) if self.alive else "closed"
         if error:
             # The pasted text is now in the box: treat it as a draft and do not press Enter.
             self.draft.dirty, self.draft.entered = True, False
@@ -668,8 +686,7 @@ class Wrapper:
     def interrupt(self):
         state, _ = self.state()
         # Escape on a permission card would answer it, so only a running turn is stopped.
-        # With a draft, Escape could mix queued text back into the input box.
-        if state == "busy" and (self.draft.dirty or self.user_typing()):
+        if state == "busy" and self.user_typing():
             return {"ok": False, "error": "terminal_draft"}
         if state != "busy":
             return {"ok": False, "error": "terminal_busy" if state != "idle" else "terminal_idle"}
@@ -679,6 +696,8 @@ class Wrapper:
             self.settle(0.25)
             if self.alive and self.state()[0] == "busy":
                 self.write_child(b"\x1b")
+        # Mark draft dirty so the next send() clears any prompt restored on Escape.
+        self.draft.dirty, self.draft.entered, self.draft.entered_at = True, False, None
         return {"ok": True}
 
     def answer_card(self, steps):
@@ -719,7 +738,7 @@ class Wrapper:
         if operation == "send" and isinstance(request.get("text"), str):
             if self.backend not in ("claude", "agy"):
                 return {"ok": False, "error": "unsupported_backend", "typed": False}
-            return self.send(request["text"])
+            return self.send(request["text"], clear_draft=request.get("clearDraft", True) is not False)
         if operation == "interrupt" and self.backend in ("claude", "agy"):
             return self.interrupt()
         if operation == "answer_card" and self.backend in ("claude", "agy"):

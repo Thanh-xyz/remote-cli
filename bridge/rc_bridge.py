@@ -46,7 +46,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -5136,26 +5136,37 @@ def _cli_command_candidate(command):
 def _read_process_snapshot():
     """One ps for the current user on Darwin/Linux. Return sanitized metadata only."""
     try:
-        result = subprocess.run(["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,ppid=,lstart=,command="],
+        result = subprocess.run(["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,ppid=,stat=,lstart=,command="],
                                 env=dict(os.environ, LC_ALL="C"), capture_output=True, text=True, timeout=2)
         if result.returncode:
             raise OSError()
         rows = ProcessSnapshot()
         for line in result.stdout.splitlines():
-            match = re.match(r"^\s*(\d+)\s+(\d+)\s+(.{24})\s+(.*)$", line)
+            match = re.match(r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.{24})\s+(.*)$", line)
             if not match:
                 continue
-            started = start_second(match[3], local=True)
+            stat_flag = match[3]
+            cmdline = match[5]
+            if "Z" in stat_flag or "<defunct>" in cmdline:
+                continue
+            started = start_second(match[4], local=True)
             if started is not None:
-                cmdline = match[4]
                 first_token = cmdline.lstrip().split(None, 1)[0] if cmdline.strip() else ""
                 exe = first_token.strip("\"'").rsplit("/", 1)[-1].lstrip("-")
                 is_shell = exe in ("bash", "sh", "zsh", "dash", "fish", "ksh", "ash")
                 is_helper = (
                     "--mcp-stdio" in cmdline
+                    or "mcp-server" in cmdline
+                    or "mcp_server" in cmdline
                     or "rc_bridge" in cmdline
                     or "--chrome-native-host" in cmdline
-                    or exe in ("crashpad_handler", "chrome_crashpad_handler", "fusermount", "fusermount3")
+                    or exe in (
+                        "crashpad_handler", "chrome_crashpad_handler",
+                        "fusermount", "fusermount3",
+                        "rg", "ripgrep",
+                        "typescript-language-server", "pyright", "pyright-langserver",
+                        "rust-analyzer", "gopls", "clangd",
+                    )
                 )
                 rows[int(match[1])] = {"ppid": int(match[2]), "started": started,
                                         **({"shell": True} if is_shell else {}),
@@ -5164,7 +5175,7 @@ def _read_process_snapshot():
                 identity = rows[int(match[1])]
                 if identity.get("backend"):
                     try:
-                        words = shlex.split(match[4])
+                        words = shlex.split(cmdline)
                         flags = ("--session", "-s", "--continue", "-c") if identity["backend"] == "opencode" else ("--resume", "-r", "--continue", "-c")
                         identity["resumed"] = (any(word.split("=", 1)[0] in flags for word in words[1:]) or
                                                bool(identity.get("resumed")))
@@ -9194,8 +9205,6 @@ class TerminalQueue:
         """Why a queued message cannot be typed/interrupted yet, or None."""
         if item.get("state") != "queued" or not status:
             return None
-        if status.get("draft") is True:
-            return "terminal_draft"
         state = status.get("state")
         if state == "waiting":
             return "permission_prompt"
@@ -9276,8 +9285,8 @@ class TerminalQueue:
         if not terminal:
             return
         status = terminal[1]
-        # Never Escape on a permission card, with a draft, or before any answer.
-        if status.get("state") != "busy" or status.get("draft") is not False:
+        # Never Escape on a permission card or before any answer.
+        if status.get("state") != "busy":
             return
         sid = session["id"]
         with self.bridge.lock:
@@ -9467,14 +9476,14 @@ class TerminalQueue:
                     if not terminal:
                         continue
                     did_interrupt = bool(self.interrupt_queued(session, terminal))
-                    if terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
+                    if terminal[1].get("state") != "idle":
                         if _mode == "now" and did_interrupt:
                             for _ in range(6):
                                 self.bridge.closed.wait(0.25)
                                 terminal = self.find(session)
-                                if not terminal or (terminal[1].get("state") == "idle" and terminal[1].get("draft") is False):
+                                if not terminal or terminal[1].get("state") == "idle":
                                     break
-                            if not terminal or terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
+                            if not terminal or terminal[1].get("state") != "idle":
                                 continue
                         else:
                             continue
@@ -15211,16 +15220,21 @@ class Bridge:
                 sub_dir = tpath.with_suffix("") / "subagents"
                 if not sub_dir.is_dir():
                     continue
+                completed_subagents = self._claude_completed_subagents(tpath)
                 try:
                     with os.scandir(sub_dir) as entries:
                         for entry in entries:
                             if not entry.name.endswith(".jsonl") or not entry.is_file(follow_symlinks=False):
                                 continue
+                            stem = entry.name[:-6]
+                            agent_id = stem[6:] if stem.startswith("agent-") else stem
+                            if agent_id in completed_subagents or stem in completed_subagents:
+                                continue
                             try:
                                 st = entry.stat(follow_symlinks=False)
                             except OSError:
                                 continue
-                            if now - st.st_mtime >= 600:
+                            if now - st.st_mtime >= 180:
                                 continue
                             state, _ = self._native_agent_state(entry.path)
                             if state == "running":
@@ -17363,13 +17377,35 @@ class Bridge:
         return None
 
     @staticmethod
+    def _claude_completed_subagents(path):
+        """Return subagent IDs already reported completed/failed/killed in the parent transcript."""
+        completed = set()
+        try:
+            info = Path(path).stat()
+            with open(path, "rb") as stream:
+                stream.seek(max(0, info.st_size - 262144))
+                tail = stream.read(262144).decode("utf-8", errors="ignore")
+        except OSError:
+            return completed
+        for block in re.findall(r"<task-notification>.*?</task-notification>", tail, flags=re.DOTALL):
+            status_match = re.search(r"<status>\s*(completed|failed|killed|stopped|cancelled)\s*</status>", block, flags=re.IGNORECASE)
+            if not status_match:
+                continue
+            tid_match = re.search(r"<task-id>\s*([A-Za-z0-9_-]+)\s*</task-id>", block)
+            if tid_match:
+                completed.add(tid_match.group(1))
+        for aid_match in re.finditer(r"agentId:\s*([A-Za-z0-9_-]+)", tail):
+            completed.add(aid_match.group(1))
+        return completed
+
+    @staticmethod
     def _native_agent_state(path):
         """finished/stopped/running for a subagent transcript, read from its tail only."""
         try:
             info = Path(path).stat()
             with open(path, "rb") as stream:
-                stream.seek(max(0, info.st_size - 32768))
-                window = stream.read(32768)
+                stream.seek(max(0, info.st_size - 262144))
+                window = stream.read(262144)
         except OSError:
             return "running", None
         turn = ClaudeTurnMetadata()
