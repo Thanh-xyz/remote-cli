@@ -351,12 +351,26 @@ class WrappedTerminalTest(unittest.TestCase):
                              {"ok": False, "error": "terminal_busy", "typed": False})
         self.assertEqual(self.received(), b"")
 
-    def test_user_draft_refuses_without_typing(self):
+    def test_user_draft_is_cleared_before_sending(self):
         self.start()
         os.write(self.master, b"half")
         self.wait(lambda: self.received() == b"half")
-        self.assertEqual(self.request(op="send", text="no")["error"], "terminal_draft")
+        self.assertEqual(self.request(op="send", text="no", clearDraft=False)["error"], "terminal_draft")
         self.assertEqual(self.received(), b"half")
+        reply = self.request(op="send", text="yes")
+        self.assertTrue(reply["ok"], reply)
+        self.wait(lambda: self.received().endswith(b"\x1b[200~yes\x1b[201~\r"))
+        self.assertIn(rcc.CLEAR_DRAFT, self.received())
+
+    def test_recent_enter_waits_before_sending(self):
+        self.start()
+        os.write(self.master, b"pc prompt\r")
+        self.wait(lambda: self.received() == b"pc prompt\r")
+        self.assertEqual(self.request(op="send", text="ios")["error"], "terminal_draft")
+
+    def test_claude_shell_status_is_treated_as_idle(self):
+        self.assertEqual(rcc.claude_status({"status": "shell"}), "idle")
+        self.assertEqual(rcc.claude_status({"status": "shell", "waitingFor": "permission"}), "waiting")
 
     def test_card_appearing_after_paste_never_gets_enter(self):
         self.start(FAKE_BUSY_ON_PASTE="1")
@@ -365,7 +379,7 @@ class WrappedTerminalTest(unittest.TestCase):
         self.pump(0.2)
         self.assertNotIn(b"\r", self.received())
         self.set_state("idle")
-        self.assertEqual(self.request(op="send", text="again")["error"], "terminal_draft")
+        self.assertEqual(self.request(op="send", text="again", clearDraft=False)["error"], "terminal_draft")
 
     def test_escape_only_stops_a_running_turn(self):
         self.start()
@@ -374,8 +388,10 @@ class WrappedTerminalTest(unittest.TestCase):
         self.assertFalse(self.request(op="interrupt")["ok"])
         self.assertEqual(self.received(), b"")
         self.set_state("busy")
+        os.write(self.master, b"draft")
+        self.wait(lambda: self.received() == b"draft")
         self.assertTrue(self.request(op="interrupt")["ok"])
-        self.wait(lambda: self.received() == b"\x1b")
+        self.wait(lambda: self.received() == b"draft\x1b")
 
     def test_unknown_protocol_is_rejected(self):
         self.start()

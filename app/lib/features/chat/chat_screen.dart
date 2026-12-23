@@ -1067,6 +1067,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
               onPressed: () => Navigator.pop(context, 'open-terminal'),
               child: const Text('Mở trên terminal PC'),
             ),
+          if (canOpenTerminal)
+            CupertinoActionSheetAction(
+              key: const ValueKey('chat-close-terminal'),
+              onPressed: () => Navigator.pop(context, 'close-terminal'),
+              child: const Text('Đóng terminal PC'),
+            ),
           if (attach != null)
             CupertinoActionSheetAction(
               onPressed: () => Navigator.pop(context, 'attach'),
@@ -1114,6 +1120,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       await _controller.reload();
     } else if (action == 'open-terminal') {
       await _openInTerminal(lane);
+    } else if (action == 'close-terminal') {
+      await _closeInTerminal(lane);
     } else if (action == 'attach' && attach != null) {
       await confirmAttachControl(context, attach: attach);
     } else if (action == 'force-close') {
@@ -1155,8 +1163,60 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(message)),
       );
+      unawaited(() async {
+        for (final delayMs in const [1500, 2000, 2500]) {
+          await Future<void>.delayed(Duration(milliseconds: delayMs));
+          if (!mounted) return;
+          await _controller.refresh(silent: true);
+          if (!mounted) return;
+          await ref
+              .read(terminalQueueControllerProvider(_queueKey).notifier)
+              .refresh(silent: true);
+          if (!mounted) return;
+          if (ref.read(terminalQueueControllerProvider(_queueKey)).injectable ==
+              true) {
+            break;
+          }
+        }
+      }());
+    } on RcBridgeException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message)),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Không mở được phiên trên terminal PC. Hãy thử lại.'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _closeInTerminal(Lane lane) async {
+    final bridge = ref
+        .read(bridgeTransportProvider(widget.serverId))
+        .asData
+        ?.value
+        ?.client;
+    if (bridge == null) return;
+    final prefix = '${lane.backend.name}:';
+    final localId = lane.id.startsWith(prefix)
+        ? lane.id.substring(prefix.length)
+        : lane.id;
+    try {
+      final message = await bridge.closeInTerminal(
+        localId,
+        backend: lane.backend.name,
+        directory: lane.directory,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message)),
+      );
       unawaited(
-        Future<void>.delayed(const Duration(milliseconds: 1500), () async {
+        Future<void>.delayed(const Duration(milliseconds: 800), () async {
           if (!mounted) return;
           await _controller.refresh(silent: true);
           if (!mounted) return;
@@ -1174,7 +1234,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Không mở được phiên trên terminal PC. Hãy thử lại.'),
+          content: Text('Không đóng được phiên trên terminal PC. Hãy thử lại.'),
         ),
       );
     }
@@ -1406,8 +1466,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       block: item,
       timeLabel: timestamps.visibleLabel(item.parts.last.messageId),
       active:
-          (state.thinking ||
-              state.sessionState == AgentSessionState.running) &&
+          _isAgentRunning(state) &&
           transcript.activeBlockIndex == transcript.indices[item.id],
     ),
     ErrorTimelineItem() => Padding(
@@ -1417,9 +1476,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     SystemTimelineItem() => ProgressSystemLine(entry: item.entry),
     TurnFooter() => TurnFooterView(
       footer: item,
-      busy: state.active && identical(item, transcript.items.lastOrNull),
+      busy:
+          (state.active || _isAgentRunning(state)) &&
+          identical(item, transcript.items.lastOrNull),
       thinking:
-          state.thinking &&
+          _isAgentRunning(state) &&
           identical(item, transcript.items.lastOrNull) &&
           transcript.activeBlockIndex == null,
       timeLabel: timestamps.visibleLabel(item.messages.last.id),
@@ -1455,6 +1516,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
       },
     ),
   };
+
+  bool _isAgentRunning(ChatState state) => state.sessionState != null
+      ? state.sessionState == AgentSessionState.running || state.thinking
+      : state.thinking || state.busy || widget.lane.countsAsRunning;
 
   @override
   Widget build(BuildContext context) {
@@ -1557,10 +1622,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     final timeline = transcript.items;
     final timestamps = _timestampsFor(state);
     final pendingIndicator =
-        (state.thinking || state.sessionState == AgentSessionState.running) &&
-            timeline.lastOrNull is! TurnFooter
-        ? 1
-        : 0;
+        _isAgentRunning(state) && timeline.lastOrNull is! TurnFooter ? 1 : 0;
     final preferences = ref.watch(chatPreferencesProvider(_key));
     ref.listen(chatPreferencesProvider(_key), (before, next) {
       if (before?.draft == next.draft || _text.text == next.draft) return;
@@ -3014,6 +3076,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> {
     return SessionPolling(
       interval: queueItems.any((item) => item.state.pending)
           ? const Duration(seconds: 1)
+          : (state.liveOnTerminal && queueState.injectable != true)
+          ? const Duration(seconds: 3)
           : const Duration(seconds: 30),
       enabled: queuePolling,
       onPoll: () async {

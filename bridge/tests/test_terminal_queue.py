@@ -125,15 +125,15 @@ class QueueTest(unittest.TestCase):
             self.add()
         self.assertEqual(raised.exception.code, "terminal_unavailable")
 
-    def test_waits_while_busy_waiting_or_drafting_then_types_once(self):
+    def test_waits_while_busy_or_waiting_then_types_once_even_with_draft(self):
         terminal = self.terminal()
         terminal.state = "busy"
         self.add()
-        for state, draft in (("busy", False), ("waiting", False), ("unknown", False), ("idle", True)):
+        for state, draft in (("busy", False), ("waiting", False), ("unknown", False)):
             terminal.state, terminal.draft = state, draft
             self.settle()
             self.assertEqual((self.item()["state"], terminal.sent), ("queued", []))
-        terminal.state, terminal.draft = "idle", False
+        terminal.state, terminal.draft = "idle", True
         channel = self.bridge.bus.subscribe()
         try:
             self.settle()
@@ -228,9 +228,7 @@ class QueueTest(unittest.TestCase):
         terminal.state, terminal.draft = "busy", True
         self.add(mode="now")
         item = self.item()
-        self.assertEqual((item["mode"], item["reason"]), ("now", "terminal_draft"))
-        terminal.draft = False
-        self.assertEqual(self.item()["reason"], "waiting_response")
+        self.assertEqual((item["mode"], item["reason"]), ("now", "waiting_response"))
         terminal.state = "waiting"
         self.assertEqual(self.item()["reason"], "permission_prompt")
         terminal.state = "idle"

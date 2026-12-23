@@ -46,7 +46,7 @@ try:
 except ImportError:  # Python 3.8 keeps epoch/ISO parsing without a new dependency.
     ZoneInfo = None
 
-VERSION = "1.5.4"
+VERSION = "1.6.1"
 MANAGED_BRIDGE = Path(__file__).name == "rc_bridge_managed.py"
 # Hash of the code this process loaded; the file on disk may be replaced later.
 try:
@@ -5136,26 +5136,37 @@ def _cli_command_candidate(command):
 def _read_process_snapshot():
     """One ps for the current user on Darwin/Linux. Return sanitized metadata only."""
     try:
-        result = subprocess.run(["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,ppid=,lstart=,command="],
+        result = subprocess.run(["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,ppid=,stat=,lstart=,command="],
                                 env=dict(os.environ, LC_ALL="C"), capture_output=True, text=True, timeout=2)
         if result.returncode:
             raise OSError()
         rows = ProcessSnapshot()
         for line in result.stdout.splitlines():
-            match = re.match(r"^\s*(\d+)\s+(\d+)\s+(.{24})\s+(.*)$", line)
+            match = re.match(r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.{24})\s+(.*)$", line)
             if not match:
                 continue
-            started = start_second(match[3], local=True)
+            stat_flag = match[3]
+            cmdline = match[5]
+            if "Z" in stat_flag or "<defunct>" in cmdline:
+                continue
+            started = start_second(match[4], local=True)
             if started is not None:
-                cmdline = match[4]
                 first_token = cmdline.lstrip().split(None, 1)[0] if cmdline.strip() else ""
                 exe = first_token.strip("\"'").rsplit("/", 1)[-1].lstrip("-")
                 is_shell = exe in ("bash", "sh", "zsh", "dash", "fish", "ksh", "ash")
                 is_helper = (
                     "--mcp-stdio" in cmdline
+                    or "mcp-server" in cmdline
+                    or "mcp_server" in cmdline
                     or "rc_bridge" in cmdline
                     or "--chrome-native-host" in cmdline
-                    or exe in ("crashpad_handler", "chrome_crashpad_handler", "fusermount", "fusermount3")
+                    or exe in (
+                        "crashpad_handler", "chrome_crashpad_handler",
+                        "fusermount", "fusermount3",
+                        "rg", "ripgrep",
+                        "typescript-language-server", "pyright", "pyright-langserver",
+                        "rust-analyzer", "gopls", "clangd",
+                    )
                 )
                 rows[int(match[1])] = {"ppid": int(match[2]), "started": started,
                                         **({"shell": True} if is_shell else {}),
@@ -5164,7 +5175,7 @@ def _read_process_snapshot():
                 identity = rows[int(match[1])]
                 if identity.get("backend"):
                     try:
-                        words = shlex.split(match[4])
+                        words = shlex.split(cmdline)
                         flags = ("--session", "-s", "--continue", "-c") if identity["backend"] == "opencode" else ("--resume", "-r", "--continue", "-c")
                         identity["resumed"] = (any(word.split("=", 1)[0] in flags for word in words[1:]) or
                                                bool(identity.get("resumed")))
@@ -7405,7 +7416,7 @@ class AntigravityAdapter:
         return (match.group(1) if match else content).strip()
 
     def _stored_user_ids(self, sid):
-        """Return [(normalized_text, message_id)] of user prompts stored by the bridge."""
+        """Return [(normalized_text, message_id, created_ts)] of user prompts stored by the bridge."""
         try:
             with self.bridge.lock:
                 self.bridge.check_open()
@@ -7427,12 +7438,79 @@ class AntigravityAdapter:
             text = " ".join(
                 str(p.get("text", "")).strip()
                 for p in parts
+                if isinstance(p, dict)
+                and p.get("type") == "text"
+                and not str(p.get("text", "")).lstrip().startswith("📎 Ảnh đính kèm:")
+            ).strip()
+            norm = " ".join(text.split())
+            created_ts = timestamp_seconds(msg.get("createdAt"))
+            if norm and isinstance(mid, str) and mid:
+                result.append((norm, mid, created_ts))
+        return result
+
+    def _stored_assistant_ids(self, sid):
+        """Return (by_step, by_text) for assistant messages stored by the bridge.
+
+        by_step maps step_index string (from ':step-<N>' ACP wire IDs) to message_id.
+        by_text is [(normalized_text, message_id, created_ts)] for non-step fallback.
+        """
+        try:
+            with self.bridge.lock:
+                self.bridge.check_open()
+                rows = self.bridge.db.execute(
+                    "SELECT id, value FROM messages WHERE session=? ORDER BY rowid",
+                    (sid,),
+                ).fetchall()
+        except Exception:
+            return {}, []
+        by_step = {}
+        by_text = []
+        for mid, raw in rows:
+            if not isinstance(mid, str) or not mid:
+                continue
+            try:
+                msg = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            step_match = re.search(r":step-(\d+)$", mid)
+            if step_match:
+                by_step[step_match.group(1)] = mid
+                continue
+            parts = msg.get("parts") or []
+            text = " ".join(
+                str(p.get("text", "")).strip()
+                for p in parts
                 if isinstance(p, dict) and p.get("type") == "text"
             ).strip()
             norm = " ".join(text.split())
-            if norm and isinstance(mid, str) and mid:
-                result.append((norm, mid))
-        return result
+            created_ts = timestamp_seconds(msg.get("createdAt"))
+            if norm:
+                by_text.append((norm, mid, created_ts))
+        return by_step, by_text
+
+    @staticmethod
+    def _pick_stored_id(stored_rows, used_indices, norm, entry_ts):
+        """Match a stored bridge message by normalized text, preferring closest timestamp."""
+        best_idx = None
+        best_delta = None
+        for s_idx, (s_norm, _s_id, s_ts) in enumerate(stored_rows):
+            if s_idx in used_indices or s_norm != norm:
+                continue
+            if entry_ts and s_ts:
+                delta = abs(entry_ts - s_ts)
+                if delta > 180:
+                    continue
+                if best_delta is None or delta < best_delta:
+                    best_delta = delta
+                    best_idx = s_idx
+            elif best_idx is None:
+                best_idx = s_idx
+        if best_idx is not None:
+            used_indices.add(best_idx)
+            return stored_rows[best_idx][1]
+        return None
 
     def transcript_messages(self, session):
         native = self.conversation(session["id"])
@@ -7448,6 +7526,8 @@ class AntigravityAdapter:
             return []
         stored_users = self._stored_user_ids(session["id"])
         used_stored = set()
+        stored_by_step, stored_assistants = self._stored_assistant_ids(session["id"])
+        used_assistants = set()
         rows = []
         for idx, raw in enumerate(lines):
             if not raw.strip():
@@ -7461,17 +7541,17 @@ class AntigravityAdapter:
             kind = entry.get("type")
             source = entry.get("source")
             created = entry.get("created_at") if isinstance(entry.get("created_at"), str) else now()
-            mid = "agy:%s:%s:%d" % (native[:8], entry.get("step_index", idx), idx)
+            entry_ts = timestamp_seconds(created)
+            step_index = entry.get("step_index")
+            mid = "agy:%s:%s:%d" % (native[:8], step_index if step_index is not None else idx, idx)
             if kind == "USER_INPUT" and source == "USER_EXPLICIT":
                 text = self._extract_user_request(entry.get("content"))
                 if not text:
                     continue
                 norm = " ".join(text.split())
-                for s_idx, (s_norm, s_id) in enumerate(stored_users):
-                    if s_idx not in used_stored and s_norm == norm:
-                        mid = s_id
-                        used_stored.add(s_idx)
-                        break
+                matched_id = self._pick_stored_id(stored_users, used_stored, norm, entry_ts)
+                if matched_id:
+                    mid = matched_id
                 rows.append({
                     "id": mid,
                     "role": "user",
@@ -7479,6 +7559,15 @@ class AntigravityAdapter:
                     "parts": [{"id": mid + ":0", "type": "text", "text": text}],
                 })
             elif kind == "PLANNER_RESPONSE" and source == "MODEL":
+                if step_index is not None and str(step_index) in stored_by_step:
+                    mid = stored_by_step[str(step_index)]
+                else:
+                    content_str = entry.get("content") if isinstance(entry.get("content"), str) else ""
+                    norm = " ".join(content_str.split())
+                    if norm:
+                        matched_id = self._pick_stored_id(stored_assistants, used_assistants, norm, entry_ts)
+                        if matched_id:
+                            mid = matched_id
                 parts = []
                 thinking = entry.get("thinking")
                 if isinstance(thinking, str) and thinking.strip():
@@ -9116,8 +9205,6 @@ class TerminalQueue:
         """Why a queued message cannot be typed/interrupted yet, or None."""
         if item.get("state") != "queued" or not status:
             return None
-        if status.get("draft") is True:
-            return "terminal_draft"
         state = status.get("state")
         if state == "waiting":
             return "permission_prompt"
@@ -9198,8 +9285,8 @@ class TerminalQueue:
         if not terminal:
             return
         status = terminal[1]
-        # Never Escape on a permission card, with a draft, or before any answer.
-        if status.get("state") != "busy" or status.get("draft") is not False:
+        # Never Escape on a permission card or before any answer.
+        if status.get("state") != "busy":
             return
         sid = session["id"]
         with self.bridge.lock:
@@ -9389,14 +9476,14 @@ class TerminalQueue:
                     if not terminal:
                         continue
                     did_interrupt = bool(self.interrupt_queued(session, terminal))
-                    if terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
+                    if terminal[1].get("state") != "idle":
                         if _mode == "now" and did_interrupt:
                             for _ in range(6):
                                 self.bridge.closed.wait(0.25)
                                 terminal = self.find(session)
-                                if not terminal or (terminal[1].get("state") == "idle" and terminal[1].get("draft") is False):
+                                if not terminal or terminal[1].get("state") == "idle":
                                     break
-                            if not terminal or terminal[1].get("state") != "idle" or terminal[1].get("draft") is not False:
+                            if not terminal or terminal[1].get("state") != "idle":
                                 continue
                         else:
                             continue
@@ -15133,16 +15220,21 @@ class Bridge:
                 sub_dir = tpath.with_suffix("") / "subagents"
                 if not sub_dir.is_dir():
                     continue
+                completed_subagents = self._claude_completed_subagents(tpath)
                 try:
                     with os.scandir(sub_dir) as entries:
                         for entry in entries:
                             if not entry.name.endswith(".jsonl") or not entry.is_file(follow_symlinks=False):
                                 continue
+                            stem = entry.name[:-6]
+                            agent_id = stem[6:] if stem.startswith("agent-") else stem
+                            if agent_id in completed_subagents or stem in completed_subagents:
+                                continue
                             try:
                                 st = entry.stat(follow_symlinks=False)
                             except OSError:
                                 continue
-                            if now - st.st_mtime >= 600:
+                            if now - st.st_mtime >= 180:
                                 continue
                             state, _ = self._native_agent_state(entry.path)
                             if state == "running":
@@ -17285,13 +17377,35 @@ class Bridge:
         return None
 
     @staticmethod
+    def _claude_completed_subagents(path):
+        """Return subagent IDs already reported completed/failed/killed in the parent transcript."""
+        completed = set()
+        try:
+            info = Path(path).stat()
+            with open(path, "rb") as stream:
+                stream.seek(max(0, info.st_size - 262144))
+                tail = stream.read(262144).decode("utf-8", errors="ignore")
+        except OSError:
+            return completed
+        for block in re.findall(r"<task-notification>.*?</task-notification>", tail, flags=re.DOTALL):
+            status_match = re.search(r"<status>\s*(completed|failed|killed|stopped|cancelled)\s*</status>", block, flags=re.IGNORECASE)
+            if not status_match:
+                continue
+            tid_match = re.search(r"<task-id>\s*([A-Za-z0-9_-]+)\s*</task-id>", block)
+            if tid_match:
+                completed.add(tid_match.group(1))
+        for aid_match in re.finditer(r"agentId:\s*([A-Za-z0-9_-]+)", tail):
+            completed.add(aid_match.group(1))
+        return completed
+
+    @staticmethod
     def _native_agent_state(path):
         """finished/stopped/running for a subagent transcript, read from its tail only."""
         try:
             info = Path(path).stat()
             with open(path, "rb") as stream:
-                stream.seek(max(0, info.st_size - 32768))
-                window = stream.read(32768)
+                stream.seek(max(0, info.st_size - 262144))
+                window = stream.read(262144)
         except OSError:
             return "running", None
         turn = ClaudeTurnMetadata()
@@ -19447,6 +19561,33 @@ class Bridge:
         model = body.get("model")
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ApiError(400, "invalid_request", "Model không hợp lệ.")
+        if (not attachments and body.get("confirmActive") is not True and
+                text.strip() and re.fullmatch(r"[\w-]{1,80}", pid)):
+            with self.lock:
+                self.check_open()
+                session_for_queue = self.session(sid)
+            if session_for_queue.get("backend") in ("claude", "antigravity"):
+                terminal = self.terminal_queue.find(session_for_queue)
+                if terminal and terminal[1].get("injectable") is True:
+                    queue_model = (
+                        model.strip()
+                        if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", model.strip())
+                        else None
+                    )
+                    try:
+                        self.terminal_queue.add(
+                            session_for_queue["id"],
+                            {
+                                "id": pid,
+                                "text": text,
+                                "mode": "idle",
+                                **({"model": queue_model} if queue_model else {}),
+                            },
+                        )
+                        return {"id": pid, "accepted": True, "duplicate": False, "queued": True}
+                    except ApiError as err:
+                        if err.code != "terminal_unavailable":
+                            raise
         deadline = time.monotonic() + 8
         while True:
             with self.lock:
@@ -19827,6 +19968,10 @@ class Bridge:
                 runtime = self.runtimes.get(sid)
                 if runtime is not None and runtime.status == "busy":
                     raise ApiError(409, "session_busy", "Phiên đang chạy; hãy đợi rảnh hoặc bấm Dừng rồi mở trên terminal PC.")
+                if self.flag(session["id"]).get("archived"):
+                    self.set_archive(session["id"], False, time.time())
+                    self.apply_flags(session, restore=False)
+                    self.bus.emit("session.updated", session["id"], session, backend)
             if self.terminal_queue.find(session) is not None:
                 return {"ok": True, "alreadyOpen": True, "message": "Phiên này đã đang mở trên terminal PC."}
             if runtime is not None:
@@ -19916,6 +20061,198 @@ class Bridge:
         if not launched:
             raise ApiError(503, "terminal_unavailable", "Không tìm thấy ứng dụng terminal trên PC.")
         return {"ok": True, "alreadyOpen": False, "terminal": launched, "message": "Đã mở phiên trên terminal PC."}
+
+    @staticmethod
+    def _find_user_processes():
+        """List (pid, argv) of processes owned by the current user."""
+        try:
+            out = subprocess.check_output(
+                ["ps", "-u", str(os.getuid()), "-o", "pid=,args="],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        me = os.getpid()
+        results = []
+        for line in out.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) < 2 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            if pid <= 1 or pid == me:
+                continue
+            raw = parts[1]
+            try:
+                argv = shlex.split(raw)
+            except ValueError:
+                argv = raw.split()
+            if argv:
+                results.append((pid, argv))
+        return results
+
+    @staticmethod
+    def _terminate_terminal_pids(primary_pids, fallback_pids=(), timeout=2.0):
+        """Send SIGTERM to primary_pids, wait briefly, then SIGKILL any survivors."""
+        me = os.getpid()
+        primary = []
+        for pid in primary_pids:
+            if isinstance(pid, int) and pid > 1 and pid != me and pid not in primary:
+                primary.append(pid)
+        all_pids = list(primary)
+        for pid in fallback_pids:
+            if isinstance(pid, int) and pid > 1 and pid != me and pid not in all_pids:
+                all_pids.append(pid)
+        if not all_pids:
+            return []
+        alive = []
+        for pid in primary:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                alive.append(pid)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                continue
+        if not alive:
+            for pid in all_pids:
+                if pid in primary:
+                    continue
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    alive.append(pid)
+                except OSError:
+                    continue
+        if not alive:
+            return []
+        deadline = time.monotonic() + timeout
+        remaining = list(all_pids)
+        while remaining and time.monotonic() < deadline:
+            still = []
+            for pid in remaining:
+                try:
+                    os.kill(pid, 0)
+                    still.append(pid)
+                except ProcessLookupError:
+                    continue
+                except OSError:
+                    continue
+            remaining = still
+            if remaining:
+                time.sleep(0.1)
+        for pid in remaining:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        return alive
+
+    def _runtime_pids(self):
+        """PIDs of bridge-managed headless runtimes so terminal close never kills them."""
+        pids = set()
+        with self.lock:
+            runtimes = list(getattr(self, "runtimes", {}).values())
+        for runtime in runtimes:
+            proc = getattr(runtime, "process", None) or getattr(runtime, "proc", None)
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 1:
+                pids.add(pid)
+        return pids
+
+    def close_in_terminal(self, sid, body=None):
+        payload = body if isinstance(body, dict) else {}
+        requested_backend = payload.get("backend")
+        is_opencode = (
+            requested_backend == "opencode"
+            or sid.startswith("opencode:")
+            or sid.startswith("ses_")
+        )
+        if is_opencode:
+            with self.lock:
+                self.check_open()
+            opencode_sid = sid.split(":", 1)[1] if sid.startswith("opencode:") else sid
+            if not opencode_sid or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", opencode_sid):
+                raise ApiError(400, "invalid_session_id", "Mã phiên OpenCode không hợp lệ.")
+            matched = []
+            for pid, argv in self._find_user_processes():
+                head = os.path.basename(argv[0])
+                has_opencode = head == "opencode" or any(
+                    os.path.basename(tok) == "opencode" for tok in argv[:2]
+                )
+                if not has_opencode or "serve" in argv[1:3]:
+                    continue
+                has_sid = False
+                for idx, tok in enumerate(argv[1:], start=1):
+                    if tok in ("--session", "-s") and idx + 1 < len(argv) and argv[idx + 1] == opencode_sid:
+                        has_sid = True
+                        break
+                    if tok in (f"--session={opencode_sid}", f"-s={opencode_sid}"):
+                        has_sid = True
+                        break
+                if has_sid:
+                    matched.append(pid)
+            closed = self._terminate_terminal_pids(matched)
+            if not closed:
+                return {"ok": True, "closed": False, "message": "Phiên này hiện không mở trên terminal PC."}
+            return {"ok": True, "closed": True, "pids": closed, "message": "Đã đóng phiên trên terminal PC."}
+
+        with self.lock:
+            self.check_open()
+            session = self.session(sid)
+            backend = session.get("backend")
+            if backend not in ("antigravity", "claude"):
+                raise ApiError(400, "unsupported_capability", "CLI này chưa hỗ trợ đóng terminal PC.")
+
+        primary_pids = []
+        fallback_pids = []
+        found = self.terminal_queue.find(session)
+        if found is not None:
+            sock_path, _status = found
+            for terminal in self.terminal_queue.terminals():
+                if terminal.get("socket") == sock_path:
+                    wrapper_pid = terminal.get("wrapper")
+                    child_pid = terminal.get("pid")
+                    if isinstance(wrapper_pid, int) and wrapper_pid > 1:
+                        primary_pids.append(wrapper_pid)
+                    if isinstance(child_pid, int) and child_pid > 1:
+                        fallback_pids.append(child_pid)
+                    break
+
+        if not primary_pids:
+            excluded = self._runtime_pids()
+            if backend == "antigravity":
+                native = self.agy.conversation(sid)
+                if native and re.fullmatch(UUID_PATTERN, native):
+                    for pid, argv in self._find_user_processes():
+                        if pid in excluded:
+                            continue
+                        head = os.path.basename(argv[0])
+                        is_agy = head in ("agy", "antigravity") or any(
+                            os.path.basename(tok) in ("agy", "antigravity") for tok in argv[:3]
+                        )
+                        if is_agy and native in argv[1:]:
+                            primary_pids.append(pid)
+            else:
+                native = session.get("nativeId") or (sid.split(":", 1)[1] if ":" in sid else sid)
+                if native and re.fullmatch(UUID_PATTERN, native):
+                    for pid, argv in self._find_user_processes():
+                        if pid in excluded:
+                            continue
+                        head = os.path.basename(argv[0])
+                        is_claude = head == "claude" or any(
+                            os.path.basename(tok) == "claude" for tok in argv[:3]
+                        )
+                        if is_claude and native in argv[1:]:
+                            primary_pids.append(pid)
+
+        closed = self._terminate_terminal_pids(primary_pids, fallback_pids=fallback_pids)
+        if not closed:
+            return {"ok": True, "closed": False, "message": "Phiên này hiện không mở trên terminal PC."}
+        return {"ok": True, "closed": True, "pids": closed, "message": "Đã đóng phiên trên terminal PC."}
 
     def automation_backend(self, sid):
         head = sid.split(":", 1)[0]
@@ -22352,7 +22689,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/sessions/:id/messages", "/sessions/:id/resume-at", "/sessions/:id/queue",
                   "/sessions/:id/automation",
                   "/sessions/:id/queue/:id", "/sessions/:id/prompt", "/sessions/:id/compact",
-                  "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/open-terminal", "/sessions/:id/recover",
+                  "/sessions/:id/handoff-packet", "/sessions/:id/interrupt", "/sessions/:id/open-terminal", "/sessions/:id/close-terminal", "/sessions/:id/recover",
                   "/sessions/:id/view", "/sessions/:id/attach", "/sessions/:id/detach")
         for route in routes:
             template = route.strip("/").split("/")
@@ -22691,6 +23028,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "open-terminal":
                     body = self.body() if self.headers.get("Content-Length", "0") != "0" else {}
                     self.respond(200, bridge.open_in_terminal(path[1], body=body))
+                elif len(path) == 3 and path[0] == "sessions" and path[2] == "close-terminal":
+                    body = self.body() if self.headers.get("Content-Length", "0") != "0" else {}
+                    self.respond(200, bridge.close_in_terminal(path[1], body=body))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "recover":
                     self.respond(200, bridge.recover(path[1]))
                 elif len(path) == 3 and path[0] == "sessions" and path[2] == "queue":

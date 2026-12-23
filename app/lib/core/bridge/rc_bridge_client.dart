@@ -846,6 +846,25 @@ class RcBridgeClient {
     return (body['message'] as String?) ?? 'Đã mở phiên trên terminal PC.';
   }
 
+  Future<String> closeInTerminal(
+    String sessionId, {
+    String? backend,
+    String? directory,
+  }) async {
+    final payload = <String, dynamic>{
+      if (backend != null && backend.isNotEmpty) 'backend': backend,
+      if (directory != null && directory.isNotEmpty) 'directory': directory,
+    };
+    final body = bridgeObject(
+      await request(
+        'POST',
+        '${_sessionPath(sessionId)}/close-terminal',
+        body: payload.isEmpty ? null : payload,
+      ),
+    );
+    return (body['message'] as String?) ?? 'Đã đóng phiên trên terminal PC.';
+  }
+
   Future<TerminalQueueSnapshot> terminalQueue(String sessionId) async =>
       TerminalQueueSnapshot.fromJson(
         bridgeObject(await request('GET', '${_sessionPath(sessionId)}/queue')),
